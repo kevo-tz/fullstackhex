@@ -50,4 +50,6 @@ jobs:
 
       - name: Check outdated deps
         working-directory: backend
-        run: cargo outdated --exit-code 1 --root-deps-only
+        # sqlx 0.9 is a deliberate major-version hold; ignore it so unrelated
+        # dependency updates are not blocked. Remove once the workspace migrates.
+        run: cargo outdated --exit-code 1 --root-deps-only --ignore sqlx

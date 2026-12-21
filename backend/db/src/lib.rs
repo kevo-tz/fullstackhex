@@ -79,6 +79,10 @@ mod tests {
         let database_url = match std::env::var("DATABASE_URL") {
             Ok(url) => url,
             Err(_) => {
+                assert!(
+                    std::env::var_os("REQUIRE_SERVICES").is_none(),
+                    "required test service unavailable (REQUIRE_SERVICES is set)"
+                );
                 eprintln!("SKIP: DATABASE_URL not set — skipping real-DB health check test");
                 return;
             }
@@ -93,6 +97,10 @@ mod tests {
         let pool = match pool {
             Ok(p) => p,
             Err(e) => {
+                assert!(
+                    std::env::var_os("REQUIRE_SERVICES").is_none(),
+                    "required test service unavailable (REQUIRE_SERVICES is set)"
+                );
                 eprintln!("SKIP: could not connect to database ({e}) — skipping real-DB test");
                 return;
             }
@@ -111,18 +119,29 @@ mod tests {
         let database_url = match std::env::var("DATABASE_URL") {
             Ok(url) => url,
             Err(_) => {
+                assert!(
+                    std::env::var_os("REQUIRE_SERVICES").is_none(),
+                    "required test service unavailable (REQUIRE_SERVICES is set)"
+                );
                 eprintln!("SKIP: DATABASE_URL not set");
                 return;
             }
         };
         let pool = match PgPoolOptions::new()
             .max_connections(1)
-            .acquire_timeout(Duration::from_millis(200))
+            // Long enough to open the first connection under a parallel test
+            // run (200 ms timed out and the test silently skipped); the
+            // exhausted-pool assertion only needs the second acquire to fail.
+            .acquire_timeout(Duration::from_secs(2))
             .connect(&database_url)
             .await
         {
             Ok(p) => p,
             Err(e) => {
+                assert!(
+                    std::env::var_os("REQUIRE_SERVICES").is_none(),
+                    "required test service unavailable (REQUIRE_SERVICES is set)"
+                );
                 eprintln!("SKIP: cannot connect ({e})");
                 return;
             }
@@ -131,6 +150,10 @@ mod tests {
         let _held = match pool.acquire().await {
             Ok(c) => c,
             Err(e) => {
+                assert!(
+                    std::env::var_os("REQUIRE_SERVICES").is_none(),
+                    "required test service unavailable (REQUIRE_SERVICES is set)"
+                );
                 eprintln!("SKIP: cannot acquire ({e})");
                 return;
             }

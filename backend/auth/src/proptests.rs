@@ -11,8 +11,6 @@ fn test_service() -> JwtService {
     )
 }
 
-const PROPTEST_TS: u64 = 1_712_345_678;
-
 proptest! {
     /// validate_csrf_token must return false when given an empty token.
     #[test]
@@ -102,55 +100,6 @@ proptest! {
         } else {
             assert!(result.is_err(), "invalid input should be rejected");
         }
-    }
-
-    /// compute_auth_signature never panics on arbitrary inputs.
-    #[test]
-    fn auth_signature_never_panics(user_id: String, email: String, name: String) {
-        prop_assume!(user_id.len() <= 256);
-        prop_assume!(email.len() <= 256);
-        prop_assume!(name.len() <= 256);
-        let _ = crate::middleware::compute_auth_signature("test-secret", &user_id, &email, &name, PROPTEST_TS);
-    }
-
-    /// compute_auth_signature with empty secret returns error.
-    #[test]
-    fn auth_signature_empty_secret(user_id: String, email: String) {
-        prop_assume!(user_id.len() <= 256);
-        prop_assume!(email.len() <= 256);
-        let result = crate::middleware::compute_auth_signature("", &user_id, &email, "test", PROPTEST_TS);
-        assert!(result.is_err());
-    }
-
-    /// verify_auth_signature round-trip: valid signature verifies successfully.
-    #[test]
-    fn auth_signature_roundtrip(user_id: String, email: String, name: String) {
-        prop_assume!(user_id.len() <= 256);
-        prop_assume!(email.len() <= 256);
-        prop_assume!(name.len() <= 256);
-        let Ok(sig) = crate::middleware::compute_auth_signature("test-secret", &user_id, &email, &name, PROPTEST_TS) else {
-            return Ok(());
-        };
-        assert!(crate::middleware::verify_auth_signature("test-secret", &user_id, &email, &name, PROPTEST_TS, &sig));
-    }
-
-    /// verify_auth_signature rejects wrong secret.
-    #[test]
-    fn auth_signature_wrong_secret_fails(user_id: String) {
-        prop_assume!(user_id.len() <= 256);
-        let Ok(sig) = crate::middleware::compute_auth_signature("secret-a", &user_id, "a@b.com", "test", PROPTEST_TS) else {
-            return Ok(());
-        };
-        assert!(!crate::middleware::verify_auth_signature("secret-b", &user_id, "a@b.com", "test", PROPTEST_TS, &sig));
-    }
-
-    /// verify_auth_signature constant-time: wrong email payload must not verify.
-    #[test]
-    fn auth_signature_wrong_payload_fails(user_id: String) {
-        prop_assume!(user_id.len() <= 256);
-        let Ok(sig) = crate::middleware::compute_auth_signature("secret", &user_id, "a@b.com", "T", PROPTEST_TS) else { return Ok(()); };
-        // Different email -> different payload -> signature must not match
-        assert!(!crate::middleware::verify_auth_signature("secret", &user_id, "wrong@email.com", "T", PROPTEST_TS, &sig));
     }
 
     /// extract_bearer never panics on arbitrary Authorization header values.

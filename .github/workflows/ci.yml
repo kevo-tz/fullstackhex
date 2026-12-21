@@ -93,6 +93,8 @@ jobs:
           RATE_LIMIT_FORGOT_WINDOW: 10
           RATE_LIMIT_OAUTH_CALLBACK_MAX: 20
           RATE_LIMIT_OAUTH_CALLBACK_WINDOW: 10
+          # Fail, rather than silently skip, any test whose Postgres/Redis is unreachable.
+          REQUIRE_SERVICES: "1"
         run: cargo test --locked --workspace -- --test-threads=1
 
   python:
@@ -248,7 +250,7 @@ jobs:
         working-directory: backend
         run: |
           cargo run --locked -p api &
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             curl -s http://localhost:8001/health && break
             sleep 1
           done
@@ -258,9 +260,9 @@ jobs:
         run: |
           # Register a test user (email includes timestamp to avoid conflicts across runs)
           ts=$(date +%s)
-          resp=$(curl -s -X POST http://localhost:8001/auth/register \
+          curl -s -o /dev/null -X POST http://localhost:8001/auth/register \
             -H "Content-Type: application/json" \
-            -d "{\"email\":\"ws-ci-${ts}@test.local\",\"password\":\"test-pw-12345\",\"name\":\"WSCi\"}")
+            -d "{\"email\":\"ws-ci-${ts}@test.local\",\"password\":\"test-pw-12345\",\"name\":\"WSCi\"}"
           # Login to get a session cookie (cookie-only WS auth, no ?token=)
           cookie_jar=$(mktemp)
           http_code=$(curl -s -o /dev/null -w '%{http_code}' \
@@ -301,7 +303,7 @@ jobs:
           VITE_RUST_BACKEND_URL: http://localhost:8001
         run: |
           bun run dev &
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             curl -s http://localhost:4321 && break
             sleep 1
           done
@@ -429,8 +431,8 @@ jobs:
           print(' '.join(hashes))
           ")
           # Run a fresh scan (stdout only, does not modify baseline).
-          detect-secrets scan $(git ls-files | grep -v '^.github/.secrets.baseline$') \
-            > /tmp/fresh-baseline.json
+          mapfile -t tracked < <(git ls-files | grep -v '^.github/.secrets.baseline$')
+          detect-secrets scan "${tracked[@]}" > /tmp/fresh-baseline.json
           # Fail if any secret hash in the fresh scan is not in the known set.
           python3 -c "
           import json, sys

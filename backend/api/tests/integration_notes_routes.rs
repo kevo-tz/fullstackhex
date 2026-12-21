@@ -117,6 +117,10 @@ async fn create_test_user(pool: &PgPool, auth: &AuthService, email: &str) -> (Uu
 #[serial]
 async fn notes_create_list_get_delete() {
     let Some((state, pool)) = connect_db().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL not set or unreachable — skipping notes CRUD test");
         return;
     };
@@ -237,6 +241,10 @@ async fn notes_create_list_get_delete() {
 #[serial]
 async fn notes_create_validation_title_required() {
     let Some((state, pool)) = connect_db().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL not set or unreachable");
         return;
     };
@@ -272,6 +280,10 @@ async fn notes_create_validation_title_required() {
 #[serial]
 async fn notes_get_nonexistent_returns_404() {
     let Some((state, pool)) = connect_db().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL not set or unreachable");
         return;
     };
@@ -303,6 +315,10 @@ async fn notes_get_nonexistent_returns_404() {
 #[serial]
 async fn notes_authorization_user_b_cannot_access_user_a_note() {
     let Some((state, pool)) = connect_db().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL not set or unreachable");
         return;
     };
@@ -453,6 +469,10 @@ async fn notes_authorization_user_b_cannot_access_user_a_note() {
 #[serial]
 async fn notes_list_returns_empty_for_new_user() {
     let Some((state, pool)) = connect_db().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL not set or unreachable");
         return;
     };
@@ -506,6 +526,10 @@ async fn get_notes_json(app: axum::Router, token: &str, uri: &str) -> Value {
 #[serial]
 async fn notes_list_keyset_pagination() {
     let Some((state, pool)) = connect_db().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL not set or unreachable");
         return;
     };

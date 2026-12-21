@@ -127,18 +127,23 @@ async fn validate_ws_connection(
 ) -> WsConnectionOutcome {
     // Validate Origin when ALLOWED_ORIGIN is configured — prevents cross-site
     // WebSocket hijacking even when session cookies are present.
-    if let Some(ref allowed) = state.allowed_origin {
-        let origin = headers
-            .get(axum::http::header::ORIGIN)
-            .and_then(|v| v.to_str().ok());
-        match origin {
-            Some(o) if o == allowed => {}
-            Some(_) | None => {
-                return WsConnectionOutcome::Reject(
-                    (StatusCode::FORBIDDEN, "{\"error\":\"Origin not allowed\"}").into_response(),
-                );
-            }
-        }
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    let origin_ok = match (&state.allowed_origin, origin) {
+        (Some(allowed), Some(o)) => o == allowed,
+        (Some(_), None) => false,
+        // Without ALLOWED_ORIGIN, a browser (which always sends Origin on a
+        // WebSocket handshake) must be same-origin with the Host it reached.
+        // Clients that send no Origin are not browsers and carry no ambient
+        // cookies from another site, so they are allowed.
+        (None, Some(o)) => same_origin_as_host(o, headers),
+        (None, None) => true,
+    };
+    if !origin_ok {
+        return WsConnectionOutcome::Reject(
+            (StatusCode::FORBIDDEN, "{\"error\":\"Origin not allowed\"}").into_response(),
+        );
     }
 
     let mut token_jti: Option<String> = None;
@@ -246,6 +251,22 @@ async fn validate_ws_connection(
         permit,
         user_guard,
     }
+}
+
+/// True when the `Origin` (scheme://host[:port]) names the same authority as
+/// the request's `Host` header.
+fn same_origin_as_host(origin: &str, headers: &HeaderMap) -> bool {
+    let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    // Origin is exactly scheme "://" host [":" port], with no path.
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    authority.eq_ignore_ascii_case(host)
 }
 
 /// Handle WebSocket upgrade requests.
@@ -692,6 +713,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn same_origin_matches_host() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::HOST,
+            "app.example.com:8443".parse().unwrap(),
+        );
+        assert!(same_origin_as_host("https://app.example.com:8443", &h));
+        assert!(same_origin_as_host("https://APP.example.com:8443", &h));
+        assert!(!same_origin_as_host("https://evil.example:8443", &h));
+        assert!(!same_origin_as_host("https://app.example.com", &h));
+        assert!(!same_origin_as_host("null", &h));
+        assert!(!same_origin_as_host(
+            "https://app.example.com",
+            &HeaderMap::new()
+        ));
+    }
+
+    #[tokio::test]
+    async fn cross_origin_rejected_without_allowed_origin() {
+        let state = test_state();
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::HOST, "app.example.com".parse().unwrap());
+        h.insert(
+            axum::http::header::ORIGIN,
+            "https://evil.example".parse().unwrap(),
+        );
+        match validate_ws_connection(&h, None, &state).await {
+            WsConnectionOutcome::Reject(r) => assert_eq!(r.status(), StatusCode::FORBIDDEN),
+            WsConnectionOutcome::Permit { .. } => panic!("cross-origin WS accepted"),
+        }
+    }
+
     #[tokio::test]
     async fn validate_connection_returns_404_when_redis_disabled() {
         let headers = HeaderMap::new();
@@ -743,6 +797,10 @@ mod tests {
     #[tokio::test]
     async fn validate_connection_returns_503_when_semaphore_exhausted() {
         let Some(state) = state_with_redis(0).await else {
+            assert!(
+                std::env::var_os("REQUIRE_SERVICES").is_none(),
+                "required test service unavailable (REQUIRE_SERVICES is set)"
+            );
             eprintln!("SKIP: REDIS_URL not set or unreachable");
             return;
         };
@@ -758,6 +816,10 @@ mod tests {
     #[tokio::test]
     async fn validate_connection_returns_permit_when_all_ok() {
         let Some(state) = state_with_redis(100).await else {
+            assert!(
+                std::env::var_os("REQUIRE_SERVICES").is_none(),
+                "required test service unavailable (REQUIRE_SERVICES is set)"
+            );
             eprintln!("SKIP: REDIS_URL not set or unreachable");
             return;
         };
@@ -773,6 +835,10 @@ mod tests {
     #[tokio::test]
     async fn validate_connection_accepts_valid_token() {
         let Some(state) = state_with_redis(100).await else {
+            assert!(
+                std::env::var_os("REQUIRE_SERVICES").is_none(),
+                "required test service unavailable (REQUIRE_SERVICES is set)"
+            );
             eprintln!("SKIP: REDIS_URL not set or unreachable");
             return;
         };
@@ -819,6 +885,10 @@ mod tests {
     #[tokio::test]
     async fn validate_connection_rejects_blacklisted_token_and_releases_slot() {
         let Some(state) = state_with_redis(100).await else {
+            assert!(
+                std::env::var_os("REQUIRE_SERVICES").is_none(),
+                "required test service unavailable (REQUIRE_SERVICES is set)"
+            );
             eprintln!("SKIP: REDIS_URL not set or unreachable");
             return;
         };
@@ -876,6 +946,10 @@ mod tests {
     #[tokio::test]
     async fn validate_connection_rejects_invalid_token() {
         let Some(state) = state_with_redis(100).await else {
+            assert!(
+                std::env::var_os("REQUIRE_SERVICES").is_none(),
+                "required test service unavailable (REQUIRE_SERVICES is set)"
+            );
             eprintln!("SKIP: REDIS_URL not set or unreachable");
             return;
         };

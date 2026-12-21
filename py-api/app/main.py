@@ -179,15 +179,30 @@ def _header_text(value: str) -> str:
         return value
 
 
-async def _validate_hmac(headers: dict[str, str], method: str, trace_id: str) -> Response | None:
+def _request_target(scope: dict) -> str:
+    """The request-target as the client sent it: raw path plus any ?query."""
+    raw = scope.get("raw_path") or scope.get("path", "/").encode("utf-8")
+    target = raw.decode("latin-1")
+    query = scope.get("query_string", b"")
+    if query:
+        target += "?" + query.decode("latin-1")
+    return target
+
+
+async def _validate_hmac(
+    headers: dict[str, str], method: str, target: str, trace_id: str
+) -> Response | None:
     """Validate HMAC-SHA256 auth headers. Returns a 401 Response or None to allow.
 
     Order matters:
       1. timestamp validation
       2. payload build + HMAC verify (signature checked BEFORE the nonce replay
          check so invalid signatures never write 90s-TTL Redis keys)
-      3. nonce SET NX — only for state-changing methods (POST/PUT/DELETE/PATCH);
-         replay of an idempotent GET/HEAD/OPTIONS is harmless and skipped.
+      3. nonce SET NX for every method — the nonce is part of the signed
+         payload, so a captured request cannot be re-sent with a new one.
+
+    The signed payload binds method, request-target, timestamp and nonce as
+    well as the user identity (see backend/py-sidecar/src/signing.rs).
     """
     if not settings.shared_secret:
         return _reject(
@@ -203,7 +218,7 @@ async def _validate_hmac(headers: dict[str, str], method: str, trace_id: str) ->
     timestamp_str = headers.get("x-timestamp", "")
     nonce = headers.get("x-nonce", "")
 
-    if not all([user_id, email, signature]):
+    if not all([user_id, email, signature, nonce]):
         return _reject(
             "missing auth headers",
             "Missing auth headers",
@@ -233,7 +248,15 @@ async def _validate_hmac(headers: dict[str, str], method: str, trace_id: str) ->
     # Compact separators and raw UTF-8 (ensure_ascii=False) match
     # serde_json::to_string() on the Rust side.
     payload = json.dumps(
-        {"user_id": user_id, "email": email, "name": name, "timestamp": ts},
+        {
+            "user_id": user_id,
+            "email": email,
+            "name": name,
+            "timestamp": ts,
+            "method": method,
+            "path": target,
+            "nonce": nonce,
+        },
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -254,8 +277,8 @@ async def _validate_hmac(headers: dict[str, str], method: str, trace_id: str) ->
 
     # Replay protection: check nonce hasn't been seen (atomic SET NX).
     # Signature already verified above, so this can only be triggered by a
-    # legitimately-signed request; skip for idempotent methods.
-    if nonce and method in ("POST", "PUT", "DELETE", "PATCH"):
+    # legitimately-signed request.
+    if nonce:
         if redis_client is None:
             if settings.fail_open_on_redis_error:
                 logger.warning(
@@ -310,7 +333,9 @@ async def hmac_auth_middleware(
         k.decode("latin-1").lower(): v.decode("latin-1")
         for k, v in request.scope.get("headers", [])
     }
-    response = await _validate_hmac(headers, request.method, trace_id)
+    response = await _validate_hmac(
+        headers, request.method, _request_target(request.scope), trace_id
+    )
     if response is not None:
         return response
     return await call_next(request)
@@ -342,7 +367,7 @@ class CombinedMiddleware:
 
         # (a) HMAC auth validation — skipped for public paths
         if not is_public:
-            rejection = await _validate_hmac(headers, method, trace_id)
+            rejection = await _validate_hmac(headers, method, _request_target(scope), trace_id)
             if rejection is not None:
                 self._record(path, method, trace_id, 401, time.monotonic() - start)
                 body = rejection.body

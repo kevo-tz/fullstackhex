@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 - **Multipart storage routes validate the key and upload ID**: `PUT /storage/multipart/{key}/{upload_id}/part/{n}`, `.../complete` and `DELETE /storage/multipart/{key}/{upload_id}` now apply the same path-traversal check as the other storage routes. Previously a `..` key escaped the `users/{id}/` prefix once the S3 URL was built. The upload ID is rejected if it carries `&`, `#`, `?`, `%`, whitespace or control characters, which would change the signed S3 query. `GET /storage?prefix=` validates the prefix too.
 
+- **OAuth requires a verified email**: the OAuth callback signs into the account that owns the provider email, but it accepted unverified addresses. A GitHub user could set someone else's address as an unverified primary email and sign into that account. Google logins now require `verified_email`. GitHub logins use the public profile email only if `/user/emails` lists it as verified, otherwise the verified primary, and are rejected with 401 when there is neither.
+- **WebSocket `?token=` honours logout**: a blacklisted (logged-out) access token can no longer open `/ws`.
+
+### Fixed
+- **Sidecar HMAC with non-ASCII names**: py-api rebuilt the signed payload with `ensure_ascii=True` from latin-1-decoded headers, so every sidecar call for a user named e.g. "José" failed with 401. It now matches the Rust payload byte for byte, pinned by a shared test vector on both sides.
+- **WebSocket per-user slot leak**: the per-user connection count was taken at validation but released only inside the socket task, so upgrades that never completed leaked a slot until the user hit the limit. The slot is now released when the permit is dropped.
+- **Multipart upload IDs are percent-encoded** in the S3 query string, so IDs containing `+`, `/` or `=` sign and route correctly.
+
 ### Changed
 - **No Redis blacklist lookup for cookie sessions**: cookie-authenticated requests carry no JWT ID, so the per-request `blacklist:` lookup with an empty key is skipped.
 

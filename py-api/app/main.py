@@ -166,6 +166,19 @@ def _reject(
     )
 
 
+def _header_text(value: str) -> str:
+    """Recover the UTF-8 text of a header value that ASGI decoded as latin-1.
+
+    The Rust sidecar client writes raw UTF-8 header bytes, so a name such as
+    "José" arrives as "JosÃ©" after the latin-1 decode. Values that are not
+    valid UTF-8 are returned unchanged and will simply fail the signature.
+    """
+    try:
+        return value.encode("latin-1").decode("utf-8")
+    except UnicodeEncodeError, UnicodeDecodeError:
+        return value
+
+
 async def _validate_hmac(headers: dict[str, str], method: str, trace_id: str) -> Response | None:
     """Validate HMAC-SHA256 auth headers. Returns a 401 Response or None to allow.
 
@@ -183,9 +196,9 @@ async def _validate_hmac(headers: dict[str, str], method: str, trace_id: str) ->
             trace_id,
         )
 
-    user_id = headers.get("x-user-id", "")
-    email = headers.get("x-user-email", "")
-    name = headers.get("x-user-name", "")
+    user_id = _header_text(headers.get("x-user-id", ""))
+    email = _header_text(headers.get("x-user-email", ""))
+    name = _header_text(headers.get("x-user-name", ""))
     signature = headers.get("x-auth-signature", "")
     timestamp_str = headers.get("x-timestamp", "")
     nonce = headers.get("x-nonce", "")
@@ -217,11 +230,13 @@ async def _validate_hmac(headers: dict[str, str], method: str, trace_id: str) ->
         )
 
     # Compute expected signature: HMAC-SHA256(secret, JSON payload)
-    # Compact separators match serde_json::to_string() from Rust side
+    # Compact separators and raw UTF-8 (ensure_ascii=False) match
+    # serde_json::to_string() on the Rust side.
     payload = json.dumps(
         {"user_id": user_id, "email": email, "name": name, "timestamp": ts},
         sort_keys=True,
         separators=(",", ":"),
+        ensure_ascii=False,
     )
     expected = hmac.new(
         settings.shared_secret.encode("utf-8"),

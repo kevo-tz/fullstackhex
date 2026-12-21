@@ -102,6 +102,25 @@ async fn full_state() -> Option<AppState> {
     })
 }
 
+/// A per-request documentation-range peer address. Login brute-force backoff
+/// is keyed by client IP and persists in Redis, so without a distinct peer
+/// every test (and every re-run) shares the "unknown" IP and expected 401s
+/// turn into 429s.
+fn unique_peer() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
+    let n = uuid::Uuid::new_v4().as_u128();
+    let ip = std::net::Ipv6Addr::new(
+        0x2001,
+        0x0db8,
+        (n >> 80) as u16,
+        (n >> 64) as u16,
+        (n >> 48) as u16,
+        (n >> 32) as u16,
+        (n >> 16) as u16,
+        n as u16,
+    );
+    axum::extract::ConnectInfo(std::net::SocketAddr::new(ip.into(), 40000))
+}
+
 fn unique_email(prefix: &str) -> String {
     format!("{prefix}-{}@test.fullstackhex.local", uuid::Uuid::new_v4())
 }
@@ -544,6 +563,7 @@ async fn reset_password_full_flow_with_seeded_token() {
             Request::builder()
                 .method("POST")
                 .uri("/auth/login")
+                .extension(unique_peer())
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&serde_json::json!({
@@ -565,6 +585,7 @@ async fn reset_password_full_flow_with_seeded_token() {
             Request::builder()
                 .method("POST")
                 .uri("/auth/login")
+                .extension(unique_peer())
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&serde_json::json!({
@@ -690,6 +711,7 @@ async fn delete_account_full_flow() {
             Request::builder()
                 .method("POST")
                 .uri("/auth/login")
+                .extension(unique_peer())
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&serde_json::json!({

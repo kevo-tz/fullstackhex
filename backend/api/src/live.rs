@@ -108,7 +108,9 @@ enum WsConnectionOutcome {
     Permit {
         redis: Arc<cache::RedisClient>,
         permit: tokio::sync::OwnedSemaphorePermit,
-        user_id: Option<String>,
+        /// Holds the per-user slot from validation on; dropping it (for
+        /// example when the upgrade never completes) releases the slot.
+        user_guard: Option<WsUserGuard>,
     },
     Reject(axum::response::Response),
 }
@@ -139,10 +141,14 @@ async fn validate_ws_connection(
         }
     }
 
+    let mut token_jti: Option<String> = None;
     let maybe_user_id = if let Some(ref auth_service) = state.auth {
         if let Some(ref token_value) = token {
             match auth_service.jwt.validate_token(token_value) {
-                Ok(claims) => Some(claims.sub),
+                Ok(claims) => {
+                    token_jti = Some(claims.jti);
+                    Some(claims.sub)
+                }
                 Err(_) => {
                     return WsConnectionOutcome::Reject(
                         (StatusCode::UNAUTHORIZED, "{\"error\":\"Invalid token\"}").into_response(),
@@ -179,6 +185,25 @@ async fn validate_ws_connection(
         }
     };
 
+    // A logged-out (blacklisted) access token must not open a socket, the
+    // same rule the HTTP auth middleware applies.
+    if let (Some(jti), Some(auth_service)) = (token_jti.as_deref(), state.auth.as_ref())
+        && !jti.is_empty()
+    {
+        let blocked = match redis.cache_get::<bool>("blacklist", jti).await {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => {
+                tracing::warn!(error = %e, "WS blacklist check failed — Redis error");
+                !auth_service.config.fail_open_on_redis_error
+            }
+        };
+        if blocked {
+            return WsConnectionOutcome::Reject(
+                (StatusCode::UNAUTHORIZED, "{\"error\":\"Invalid token\"}").into_response(),
+            );
+        }
+    }
+
     let permit = match state.ws.connection_permits.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -192,6 +217,7 @@ async fn validate_ws_connection(
         }
     };
 
+    let mut user_guard = None;
     if let Some(ref uid) = maybe_user_id {
         let mut conns = state
             .ws
@@ -209,12 +235,16 @@ async fn validate_ws_connection(
             );
         }
         conns.insert(uid.clone(), current + 1);
+        user_guard = Some(WsUserGuard {
+            user_id: uid.clone(),
+            connections: state.ws.user_connections.clone(),
+        });
     }
 
     WsConnectionOutcome::Permit {
         redis,
         permit,
-        user_id: maybe_user_id,
+        user_guard,
     }
 }
 
@@ -235,21 +265,12 @@ pub async fn ws_handler(
         WsConnectionOutcome::Permit {
             redis,
             permit,
-            user_id,
+            user_guard,
         } => {
             let idle_timeout = state.ws.idle_timeout;
             let ws_shutdown = state.ws.shutdown.clone();
-            let user_connections = state.ws.user_connections.clone();
             ws.on_upgrade(move |socket| {
-                handle_socket(
-                    socket,
-                    redis,
-                    idle_timeout,
-                    ws_shutdown,
-                    user_connections,
-                    user_id,
-                    permit,
-                )
+                handle_socket(socket, redis, idle_timeout, ws_shutdown, user_guard, permit)
             })
         }
         WsConnectionOutcome::Reject(response) => response,
@@ -332,17 +353,12 @@ async fn handle_socket(
     redis: Arc<cache::RedisClient>,
     ws_idle_timeout: Duration,
     ws_shutdown: Arc<Notify>,
-    user_connections: Arc<Mutex<HashMap<String, usize>>>,
-    user_id: Option<String>,
+    _user_guard: Option<WsUserGuard>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     ACTIVE_WS_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
     ::metrics::gauge!("ws_active_connections").increment(1.0);
     let _ws_guard = WsGuard;
-    let _user_guard = user_id.map(|uid| WsUserGuard {
-        user_id: uid,
-        connections: user_connections,
-    });
 
     let subscriber = match redis.subscribe(LIVE_EVENTS_CHANNEL).await {
         Ok(rx) => rx,
@@ -788,13 +804,73 @@ mod tests {
         };
         let headers = HeaderMap::new();
         match validate_ws_connection(&headers, Some(token), &auth_state).await {
-            WsConnectionOutcome::Permit { user_id, .. } => {
-                assert_eq!(user_id, Some("user-42".to_string()));
+            WsConnectionOutcome::Permit { user_guard, .. } => {
+                assert_eq!(
+                    user_guard.as_ref().map(|g| g.user_id.as_str()),
+                    Some("user-42")
+                );
             }
             WsConnectionOutcome::Reject(response) => {
                 panic!("expected Permit, got {}", response.status());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn validate_connection_rejects_blacklisted_token_and_releases_slot() {
+        let Some(state) = state_with_redis(100).await else {
+            eprintln!("SKIP: REDIS_URL not set or unreachable");
+            return;
+        };
+        let auth = auth::AuthService::new(auth::AuthConfig {
+            jwt_secret: uuid::Uuid::new_v4().to_string(),
+            jwt_issuer: "test".to_string(),
+            jwt_expiry: 900,
+            refresh_expiry: 604800,
+            auth_mode: auth::AuthMode::Bearer,
+            google_client_id: None,
+            google_client_secret: None,
+            github_client_id: None,
+            github_client_secret: None,
+            oauth_redirect_url: None,
+            sidecar_shared_secret: None,
+            fail_open_on_redis_error: true,
+            rate_limits: Default::default(),
+            cookie_secure: false,
+        });
+        let uid = format!("ws-user-{}", uuid::Uuid::new_v4());
+        let good = auth
+            .jwt
+            .create_token(&uid, "a@b.com", None, "local")
+            .unwrap();
+        let bad = auth
+            .jwt
+            .create_token(&uid, "a@b.com", None, "local")
+            .unwrap();
+        let bad_jti = auth.jwt.validate_token(&bad).unwrap().jti;
+        let redis = state.health.redis.clone().unwrap();
+        redis
+            .cache_set("blacklist", &bad_jti, &true, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let auth_state = crate::AppState {
+            auth: Some(Arc::new(auth)),
+            ..state
+        };
+        let headers = HeaderMap::new();
+
+        match validate_ws_connection(&headers, Some(bad), &auth_state).await {
+            WsConnectionOutcome::Reject(r) => assert_eq!(r.status(), StatusCode::UNAUTHORIZED),
+            WsConnectionOutcome::Permit { .. } => panic!("blacklisted token was accepted"),
+        }
+
+        // A permit that is dropped without upgrading must release its slot.
+        match validate_ws_connection(&headers, Some(good), &auth_state).await {
+            WsConnectionOutcome::Permit { .. } => {}
+            WsConnectionOutcome::Reject(r) => panic!("expected Permit, got {}", r.status()),
+        }
+        let conns = auth_state.ws.user_connections.lock().unwrap();
+        assert!(!conns.contains_key(&uid), "per-user slot leaked");
     }
 
     #[tokio::test]

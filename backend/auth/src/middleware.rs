@@ -412,6 +412,24 @@ mod tests {
         ));
     }
 
+    /// Shared cross-stack vector; py-api's
+    /// `test_hmac_utf8_name_matches_rust_signature` uses the same values.
+    #[test]
+    fn hmac_utf8_name_matches_cross_stack_vector() {
+        let sig = compute_auth_signature(
+            "vector-secret",
+            "u-1",
+            "jose@example.com",
+            "José Ñandú 测试",
+            1_712_345_678,
+        )
+        .unwrap();
+        assert_eq!(
+            sig,
+            "3d5becdfab92681a42b65dd97c54084c29e49236ffaedde1da40af025d75ef34"
+        );
+    }
+
     #[test]
     fn hmac_wrong_secret_fails() {
         let sig = compute_auth_signature("secret1", "user-123", "a@b.com", "T", TEST_TS).unwrap();

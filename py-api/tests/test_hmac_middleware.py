@@ -293,3 +293,31 @@ async def test_hmac_redis_error_fails_closed_when_configured(monkeypatch):
     assert response.status_code == 401
     body = json.loads(response.body)
     assert "Auth service degraded" in body["error"]
+
+
+# Shared cross-stack vector: the Rust test
+# `hmac_utf8_name_matches_cross_stack_vector` in backend/auth/src/middleware.rs
+# asserts the same signature for the same inputs.
+VECTOR_SECRET = "vector-secret"
+VECTOR_NAME = "José Ñandú 测试"
+VECTOR_TS = 1712345678
+VECTOR_SIG = "3d5becdfab92681a42b65dd97c54084c29e49236ffaedde1da40af025d75ef34"
+
+
+@pytest.mark.asyncio
+async def test_hmac_utf8_name_matches_rust_signature(monkeypatch):
+    import app.main
+
+    monkeypatch.setattr(app.main.settings, "shared_secret", VECTOR_SECRET)
+    monkeypatch.setattr(app.main.time, "time", lambda: VECTOR_TS)
+    req = _make_request(
+        headers={
+            "X-User-Id": "u-1",
+            "X-User-Email": "jose@example.com",
+            "X-User-Name": VECTOR_NAME,
+            "X-Auth-Signature": VECTOR_SIG,
+            "X-Timestamp": str(VECTOR_TS),
+        }
+    )
+    response = await hmac_auth_middleware(req, _call_next_ok)
+    assert response.status_code == 200

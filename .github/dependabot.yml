@@ -22,7 +22,8 @@ updates:
         update-types:
           - "patch"
 
-  - package-ecosystem: "pip"
+  # "uv" updates pyproject.toml and uv.lock together; "pip" left the lock stale.
+  - package-ecosystem: "uv"
     directory: "/py-api"
     schedule:
       interval: "weekly"

@@ -100,7 +100,7 @@ mod tests {
     }
 
     pub(crate) const VECTOR_SIG: &str =
-        "932625e904c59fe975bbc730464d3186bbf952033e735484fe1d9e8b6d1180b0";
+        "932625e904c59fe975bbc730464d3186bbf952033e735484fe1d9e8b6d1180b0"; // pragma: allowlist secret
 
     #[test]
     fn roundtrip_and_binding() {

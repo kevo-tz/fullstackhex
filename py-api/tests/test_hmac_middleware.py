@@ -293,10 +293,12 @@ async def test_hmac_redis_error_fails_closed_when_configured(monkeypatch):
 # Shared cross-stack vector: the Rust test `cross_stack_vector` in
 # backend/py-sidecar/src/signing.rs asserts the same signature for the same
 # inputs.
-VECTOR_SECRET = "vector-secret"
+VECTOR_SECRET = "vector-secret"  # pragma: allowlist secret
 VECTOR_NAME = "José Ñandú 测试"
 VECTOR_TS = 1712345678
-VECTOR_SIG = "932625e904c59fe975bbc730464d3186bbf952033e735484fe1d9e8b6d1180b0"
+VECTOR_SIG = (
+    "932625e904c59fe975bbc730464d3186bbf952033e735484fe1d9e8b6d1180b0"  # pragma: allowlist secret
+)
 
 
 @pytest.mark.asyncio

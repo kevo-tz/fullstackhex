@@ -11,6 +11,10 @@ pub fn require_redis_url() -> String {
     match std::env::var("REDIS_URL") {
         Ok(url) => url,
         Err(_) => {
+            assert!(
+                std::env::var_os("REQUIRE_SERVICES").is_none(),
+                "required test service unavailable (REQUIRE_SERVICES is set)"
+            );
             eprintln!("=== SKIP: REDIS_URL not set (Redis integration test) ===");
             String::new()
         }

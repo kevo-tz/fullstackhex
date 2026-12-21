@@ -62,6 +62,12 @@ Auth is disabled when `JWT_SECRET` is unset or `CHANGE_ME`. The health dashboard
    GITHUB_CLIENT_SECRET=your-client-secret
    ```
 
+### Account linking
+
+An OAuth login is accepted only with an email the provider reports as verified (Google `verified_email`; GitHub: the public email if `/user/emails` lists it as verified, otherwise the verified primary).
+
+An OAuth login signs into an existing account only when that account was created with the same provider. If the email belongs to a password account or to the other provider, the callback returns `409 Conflict` and the user must sign in the way the account was created. There is no automatic cross-provider linking.
+
 ## Brute-Force Protection
 
 Progressive backoff on login failures per IP:
@@ -90,16 +96,22 @@ Bearer mode does not require CSRF — the browser cannot implicitly send the `Au
 
 ## Python Sidecar HMAC Trust
 
-The Rust backend forwards authenticated user identity to the Python sidecar over a Unix socket via signed headers:
+The Rust backend forwards authenticated user identity to the Python sidecar over a Unix socket via signed headers. `PythonSidecar::get_with_auth(path, SidecarIdentity { .. })` signs each attempt itself with `SIDECAR_SHARED_SECRET`:
 
 ```
 X-User-Id: <user_id>
 X-User-Email: <email>
 X-User-Name: <name>
-X-Auth-Signature: HMAC-SHA256(SIDECAR_SHARED_SECRET, json.dumps({"user_id": ..., "email": ..., "name": ...}, sort_keys=True))
+X-Timestamp: <unix seconds>
+X-Nonce: <uuid, new per attempt>
+X-Auth-Signature: hex HMAC-SHA256(SIDECAR_SHARED_SECRET, payload)
+
+payload = compact JSON, keys sorted, raw UTF-8:
+  {"email","method","name","nonce","path","timestamp","user_id"}
+  where path is the request-target as sent (path plus any ?query)
 ```
 
-The sidecar validates the signature on every non-public request. Set `SIDECAR_SHARED_SECRET` in `.env` and ensure both processes share the same value.
+The sidecar rebuilds the payload from the request it received, so a signature is bound to one method, one request-target and one nonce. It rejects timestamps more than 30 s from its clock, requires `X-Nonce`, and records each nonce in Redis for 90 s to reject replays. Set `SIDECAR_SHARED_SECRET` in `.env` and ensure both processes share the same value. Both sides pin the format with a shared test vector (`backend/py-sidecar/src/signing.rs`, `py-api/tests/test_hmac_middleware.py`).
 
 ## Session Config
 
@@ -118,6 +130,12 @@ Browser `WebSocket` API sends cookies automatically during the upgrade handshake
 ### Non-Browser Clients
 
 The `/live` endpoint authenticates via a valid JWT passed as a `?token=` query parameter during the WebSocket upgrade handshake, or via session cookie for clients that have one. Programmatic clients (mobile, CLI) can authenticate by obtaining a JWT from the HTTP API and passing it as `ws://host/api/live?token=<jwt>`.
+
+### Origin Check
+
+With `ALLOWED_ORIGIN` set, the handshake's `Origin` must equal it exactly. Without it, a handshake that carries an `Origin` header (every browser does) must be same-origin with the `Host` it reached; clients that send no `Origin` are allowed. The Vite dev proxy rewrites `Host`, so `.env.example` sets `ALLOWED_ORIGIN=http://localhost:4321` for development. The bundled nginx configs forward `Host $http_host` on `/api/`, so a non-default HTTPS port (`HTTPS_PORT`) still matches; a proxy that strips the port from `Host` must set `ALLOWED_ORIGIN` (passed through in `compose/prod.yml`).
+
+A `?token=` JWT that was blacklisted by logout is rejected.
 
 ### Auth Failure
 

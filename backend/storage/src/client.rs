@@ -10,6 +10,11 @@ use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 
+// Multipart upload IDs are opaque and may contain `+`, `/` or `=` (AWS,
+// MinIO and R2 issue base64-like IDs). They are percent-encoded with the
+// RFC 3986 unreserved set, which is also what SigV4 expects in the canonical
+// query string; `url::Url::parse` keeps existing `%XX` escapes unchanged.
+
 /// Build a safe object URL from endpoint, bucket, and key.
 fn build_object_url(endpoint: &str, bucket: &str, key: &str) -> Result<url::Url, url::ParseError> {
     let base = url::Url::parse(endpoint)?;
@@ -432,7 +437,12 @@ pub async fn upload_part(
 ) -> Result<PartInfo, ApiError> {
     let base = build_object_url(&config.endpoint, &config.bucket, key)
         .map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
-    let url_str = format!("{}?partNumber={}&uploadId={}", base, part_number, upload_id);
+    let url_str = format!(
+        "{}?partNumber={}&uploadId={}",
+        base,
+        part_number,
+        urlencoding::encode(upload_id)
+    );
     let signed = sign_request(config, "PUT", &url_str, "", &body)?;
 
     let resp = client
@@ -480,7 +490,12 @@ pub async fn upload_part_streaming(
 ) -> Result<PartInfo, ApiError> {
     let base = build_object_url(&config.endpoint, &config.bucket, key)
         .map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
-    let url_str = format!("{}?partNumber={}&uploadId={}", base, part_number, upload_id);
+    let url_str = format!(
+        "{}?partNumber={}&uploadId={}",
+        base,
+        part_number,
+        urlencoding::encode(upload_id)
+    );
     let signed = sign_request_unsigned(config, "PUT", &url_str, "")?;
 
     let resp = client
@@ -539,7 +554,7 @@ pub async fn complete_multipart_upload(
 ) -> Result<(), ApiError> {
     let base = build_object_url(&config.endpoint, &config.bucket, key)
         .map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
-    let url_str = format!("{}?uploadId={}", base, upload_id);
+    let url_str = format!("{}?uploadId={}", base, urlencoding::encode(upload_id));
 
     let xml = build_complete_multipart_xml(parts);
 
@@ -577,7 +592,7 @@ pub async fn abort_multipart_upload(
 ) -> Result<(), ApiError> {
     let base = build_object_url(&config.endpoint, &config.bucket, key)
         .map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
-    let url_str = format!("{}?uploadId={}", base, upload_id);
+    let url_str = format!("{}?uploadId={}", base, urlencoding::encode(upload_id));
     let signed = sign_request_unsigned(config, "DELETE", &url_str, "")?;
 
     let resp = client
@@ -1534,5 +1549,29 @@ mod tests {
         let result = list(&client, &config, "").await;
         assert!(result.is_ok());
         assert!(result.unwrap().is_empty());
+    }
+
+    #[test]
+    fn upload_id_is_percent_encoded_in_signed_query() {
+        let config = crate::StorageConfig {
+            endpoint: "http://localhost:9000".to_string(),
+            public_endpoint: "http://localhost:9000".to_string(),
+            access_key: "k".to_string(),
+            secret_key: "s".to_string(),
+            bucket: "b".to_string(),
+            region: "us-east-1".to_string(),
+            auto_create_bucket: false,
+        };
+        let id = "a+b/c=";
+        let url = format!(
+            "http://localhost:9000/b/users/u/x?uploadId={}",
+            urlencoding::encode(id)
+        );
+        assert!(url.ends_with("uploadId=a%2Bb%2Fc%3D"));
+        let parsed = url::Url::parse(&url).unwrap();
+        assert_eq!(parsed.query(), Some("uploadId=a%2Bb%2Fc%3D"));
+        let pairs: Vec<_> = parsed.query_pairs().collect();
+        assert_eq!(pairs[0].1, id);
+        assert!(sign_request(&config, "DELETE", &url, "", b"").is_ok());
     }
 }

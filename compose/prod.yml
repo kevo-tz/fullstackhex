@@ -118,6 +118,9 @@ services:
       PYTHON_LOG_LEVEL: ${PYTHON_LOG_LEVEL:-info}
       PYTHON_SIDECAR_SOCKET: /tmp/sidecar/py-api.sock
       SIDECAR_SHARED_SECRET: ${SIDECAR_SHARED_SECRET}
+      # Optional: exact browser origin for the /live WebSocket (e.g. https://app.example.com:8443).
+      # Unset, the backend requires Origin to match the forwarded Host.
+      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-}
     volumes:
       - sidecar_socket:/tmp/sidecar
     depends_on:

@@ -199,6 +199,15 @@ async fn fetch_google_user_info(
         .await
         .map_err(|e| ApiError::InternalError(format!("Google userinfo parse failed: {e}")))?;
 
+    // The callback signs into (or links) the account that owns this email,
+    // so an unverified address must never be accepted.
+    if !data.verified_email {
+        tracing::warn!("Google account email is not verified — rejecting OAuth login");
+        return Err(ApiError::Unauthorized(
+            "OAuth email address is not verified".to_string(),
+        ));
+    }
+
     Ok(OAuthUserInfo {
         provider: OAuthProvider::Google,
         provider_id: data.id,
@@ -231,19 +240,18 @@ async fn fetch_github_user_info(
         .await
         .map_err(|e| ApiError::InternalError(format!("GitHub user parse failed: {e}")))?;
 
-    // Fetch primary email if not public
-    let email = match user.email {
+    // Always consult /user/emails: it is the only response that says whether
+    // an address is verified. Prefer the public profile email when it is
+    // verified, otherwise the verified primary.
+    let emails = fetch_github_emails(access_token, http_client).await?;
+    let email = match select_github_email(user.email.as_deref(), emails) {
         Some(e) => e,
-        None => match fetch_github_primary_email(access_token, http_client).await {
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                return Err(ApiError::InternalError(
-                    "GitHub email not available — make sure user:email scope is granted"
-                        .to_string(),
-                ));
-            }
-            Err(e) => return Err(e),
-        },
+        None => {
+            tracing::warn!("GitHub account has no verified primary email — rejecting OAuth login");
+            return Err(ApiError::Unauthorized(
+                "OAuth email address is not verified".to_string(),
+            ));
+        }
     };
 
     Ok(OAuthUserInfo {
@@ -254,10 +262,10 @@ async fn fetch_github_user_info(
     })
 }
 
-async fn fetch_github_primary_email(
+async fn fetch_github_emails(
     access_token: &str,
     http_client: &reqwest::Client,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Vec<GitHubEmail>, ApiError> {
     let resp = match http_client
         .get("https://api.github.com/user/emails")
         .header("Authorization", format!("Bearer {access_token}"))
@@ -291,13 +299,15 @@ async fn fetch_github_primary_email(
             )));
         }
     };
-    Ok(emails.into_iter().find(|e| e.primary).map(|e| e.email))
+    Ok(emails)
 }
 
 #[derive(Debug, Deserialize)]
 struct GoogleUserInfo {
     id: String,
     email: String,
+    #[serde(default)]
+    verified_email: bool,
     name: Option<String>,
 }
 
@@ -313,11 +323,81 @@ struct GitHubUser {
 struct GitHubEmail {
     email: String,
     primary: bool,
+    #[serde(default)]
+    verified: bool,
+}
+
+/// Choose the email to sign in with: the public profile email if GitHub lists
+/// it as verified, else the verified primary. Unverified addresses are never
+/// returned.
+fn select_github_email(public: Option<&str>, emails: Vec<GitHubEmail>) -> Option<String> {
+    if let Some(p) = public
+        && emails
+            .iter()
+            .any(|e| e.verified && e.email.eq_ignore_ascii_case(p))
+    {
+        return Some(p.to_string());
+    }
+    emails
+        .into_iter()
+        .find(|e| e.primary && e.verified)
+        .map(|e| e.email)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gh(email: &str, primary: bool, verified: bool) -> GitHubEmail {
+        GitHubEmail {
+            email: email.to_string(),
+            primary,
+            verified,
+        }
+    }
+
+    #[test]
+    fn github_unverified_primary_is_rejected() {
+        let emails = vec![gh("victim@example.com", true, false)];
+        assert_eq!(select_github_email(None, emails), None);
+    }
+
+    #[test]
+    fn github_unverified_public_email_falls_back_to_verified_primary() {
+        let emails = vec![
+            gh("victim@example.com", false, false),
+            gh("me@example.com", true, true),
+        ];
+        assert_eq!(
+            select_github_email(Some("victim@example.com"), emails),
+            Some("me@example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn github_verified_public_email_is_used() {
+        let emails = vec![
+            gh("Pub@Example.com", false, true),
+            gh("me@example.com", true, true),
+        ];
+        assert_eq!(
+            select_github_email(Some("pub@example.com"), emails),
+            Some("pub@example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn github_email_missing_verified_field_is_treated_as_unverified() {
+        let emails: Vec<GitHubEmail> =
+            serde_json::from_str(r#"[{"email":"a@b.com","primary":true}]"#).unwrap();
+        assert_eq!(select_github_email(None, emails), None);
+    }
+
+    #[test]
+    fn google_userinfo_defaults_to_unverified() {
+        let info: GoogleUserInfo = serde_json::from_str(r#"{"id":"1","email":"a@b.com"}"#).unwrap();
+        assert!(!info.verified_email);
+    }
 
     #[test]
     fn provider_display_google() {

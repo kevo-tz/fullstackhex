@@ -320,6 +320,10 @@ async fn health_db_ok_with_real_pool() {
     let database_url = match std::env::var("DATABASE_URL") {
         Ok(url) => url,
         Err(_) => {
+            assert!(
+                std::env::var_os("REQUIRE_SERVICES").is_none(),
+                "required test service unavailable (REQUIRE_SERVICES is set)"
+            );
             eprintln!("SKIP: DATABASE_URL not set — skipping real-DB happy-path test");
             return;
         }
@@ -334,6 +338,10 @@ async fn health_db_ok_with_real_pool() {
     let pool = match pool {
         Ok(p) => p,
         Err(e) => {
+            assert!(
+                std::env::var_os("REQUIRE_SERVICES").is_none(),
+                "required test service unavailable (REQUIRE_SERVICES is set)"
+            );
             eprintln!("SKIP: could not connect to database ({e}) — skipping real-DB test");
             return;
         }

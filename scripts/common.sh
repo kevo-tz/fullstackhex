@@ -31,6 +31,8 @@ log_error() {
 load_env() {
     if [ -f .env ]; then
         set -a
+        # .env is created per machine from .env.example; nothing to follow statically.
+        # shellcheck source=/dev/null
         source .env
         set +a
         log_success "Loaded environment from .env"

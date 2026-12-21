@@ -27,6 +27,15 @@ pub struct AuthState {
     pub oauth: Arc<super::oauth::OAuthService>,
 }
 
+/// Find-or-create for OAuth logins. Updates and returns an existing row only
+/// when it belongs to the same provider; otherwise returns no row.
+const OAUTH_UPSERT_SQL: &str = "INSERT INTO users (id, email, name, provider, password_hash)
+     VALUES ($1::uuid, $2, $3, $4, NULL)
+     ON CONFLICT (email) DO UPDATE SET
+       name = EXCLUDED.name
+     WHERE users.provider = EXCLUDED.provider
+     RETURNING id::text";
+
 /// Extract client IP from the connection peer and proxy headers.
 ///
 /// When `TRUST_PROXY` is set, `X-Forwarded-For`/`X-Real-IP` are trusted only if
@@ -1064,24 +1073,29 @@ pub async fn oauth_callback(
         .await
         .map_err(|_e| ApiError::Unauthorized("OAuth authentication failed".to_string()))?;
 
-    // Find or create user (UPSERT to handle concurrent OAuth callbacks)
+    // Find or create user (UPSERT to handle concurrent OAuth callbacks).
+    // An existing account is only signed into when it was created with this
+    // same provider: the conditional DO UPDATE returns no row for an account
+    // that belongs to another provider or to a local password, so an OAuth
+    // identity can never take over an account it did not create.
     let id = uuid::Uuid::new_v4().to_string();
-    let user_id = sqlx::query_scalar::<_, String>(
-        "INSERT INTO users (id, email, name, provider, password_hash)
-         VALUES ($1, $2, $3, $4, NULL)
-         ON CONFLICT (email) DO UPDATE SET
-           name = EXCLUDED.name
-         RETURNING id::text",
-    )
+    let user_id = sqlx::query_scalar::<_, String>(OAUTH_UPSERT_SQL)
     .bind(&id)
     .bind(&user_info.email)
     .bind(&user_info.name)
     .bind(provider.to_string())
-    .fetch_one(&state.db)
+    .fetch_optional(&state.db)
     .await
     .map_err(|e| {
         tracing::error!(error = %e, "database query failed during OAuth callback");
         ApiError::InternalError("Internal server error".to_string())
+    })?
+    .ok_or_else(|| {
+        tracing::warn!(provider = %provider, "OAuth email belongs to an account with another sign-in method");
+        ApiError::Conflict(
+            "An account with this email already exists. Sign in with the method you used to create it."
+                .to_string(),
+        )
     })?;
 
     // Create JWT
@@ -1168,6 +1182,68 @@ fn parse_provider(s: &str) -> Result<super::oauth::OAuthProvider, ApiError> {
 #[cfg(test)]
 mod route_tests {
     use super::*;
+
+    /// Real-DB check of the OAuth find-or-create rule: same provider signs in,
+    /// any other existing account (local password or another provider) yields
+    /// no row, which the callback turns into 409.
+    #[tokio::test]
+    async fn oauth_upsert_only_matches_same_provider() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            assert!(
+                std::env::var_os("REQUIRE_SERVICES").is_none(),
+                "required test service unavailable (REQUIRE_SERVICES is set)"
+            );
+            eprintln!("SKIP: DATABASE_URL not set");
+            return;
+        };
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        let email = format!("oauth-link-{}@example.com", uuid::Uuid::new_v4());
+        let upsert = |provider: &'static str| {
+            let pool = pool.clone();
+            let email = email.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(OAUTH_UPSERT_SQL)
+                    .bind(uuid::Uuid::new_v4().to_string())
+                    .bind(&email)
+                    .bind(Some("N"))
+                    .bind(provider)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("query")
+            }
+        };
+        let first = upsert("github").await.expect("new user created");
+        assert_eq!(upsert("github").await, Some(first.clone()));
+        assert_eq!(upsert("google").await, None);
+
+        let local = format!("oauth-local-{}@example.com", uuid::Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO users (id, email, name, provider, password_hash) VALUES ($1::uuid, $2, NULL, 'local', 'x')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&local)
+        .execute(&pool)
+        .await
+        .expect("seed local user");
+        let hijack = sqlx::query_scalar::<_, String>(OAUTH_UPSERT_SQL)
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&local)
+            .bind(Some("N"))
+            .bind("google")
+            .fetch_optional(&pool)
+            .await
+            .expect("query");
+        assert_eq!(
+            hijack, None,
+            "OAuth must not sign into a local-password account"
+        );
+
+        sqlx::query("DELETE FROM users WHERE email = ANY($1)")
+            .bind(vec![email, local])
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+    }
     use serial_test::serial;
 
     #[test]

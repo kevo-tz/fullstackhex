@@ -1,3 +1,6 @@
+pub mod signing;
+
+pub use signing::SidecarIdentity;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -23,6 +26,8 @@ pub struct PythonSidecar {
     socket_path: PathBuf,
     timeout: Duration,
     max_retries: u32,
+    /// `SIDECAR_SHARED_SECRET`, used to sign authenticated requests.
+    shared_secret: Option<String>,
 }
 
 const MAX_HEADER_VALUE_LEN: usize = 256;
@@ -59,7 +64,15 @@ impl PythonSidecar {
             socket_path: socket_path.into(),
             timeout,
             max_retries,
+            shared_secret: None,
         }
+    }
+
+    /// Set the secret used to sign requests made with a [`SidecarIdentity`].
+    pub fn with_shared_secret(mut self, secret: impl Into<String>) -> Self {
+        let secret = secret.into();
+        self.shared_secret = (!secret.is_empty()).then_some(secret);
+        self
     }
 
     /// Create from environment variables.
@@ -87,6 +100,9 @@ impl PythonSidecar {
             socket_path,
             timeout: Duration::from_millis(timeout_ms),
             max_retries,
+            shared_secret: std::env::var("SIDECAR_SHARED_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty()),
         }
     }
 
@@ -131,11 +147,12 @@ impl PythonSidecar {
     }
 
     /// GET a path with auth headers forwarded to the Python sidecar.
-    /// `auth_headers` is `(user_id, email, name, timestamp, signature)`.
+    /// The request is signed per attempt with the configured shared secret,
+    /// binding method, path, timestamp and a fresh nonce.
     pub async fn get_with_auth(
         &self,
         path: &str,
-        auth_headers: (&str, &str, &str, u64, &str),
+        auth_headers: SidecarIdentity<'_>,
     ) -> Result<serde_json::Value, SidecarError> {
         self.get_with_trace_id(path, &uuid::Uuid::new_v4().to_string(), Some(auth_headers))
             .await
@@ -147,7 +164,7 @@ impl PythonSidecar {
         &self,
         path: &str,
         trace_id: &str,
-        auth_headers: Option<(&str, &str, &str, u64, &str)>,
+        auth_headers: Option<SidecarIdentity<'_>>,
     ) -> Result<serde_json::Value, SidecarError> {
         self.do_get(path, Some(trace_id), auth_headers, self.max_retries)
             .await
@@ -164,7 +181,7 @@ impl PythonSidecar {
         &self,
         path: &str,
         trace_id: &str,
-        auth_headers: Option<(&str, &str, &str, u64, &str)>,
+        auth_headers: Option<SidecarIdentity<'_>>,
     ) -> Result<Vec<u8>, SidecarError> {
         self.do_get_raw(path, Some(trace_id), auth_headers, self.max_retries)
             .await
@@ -181,7 +198,7 @@ impl PythonSidecar {
         &self,
         path: &str,
         trace_id: Option<&str>,
-        auth_headers: Option<(&str, &str, &str, u64, &str)>,
+        auth_headers: Option<SidecarIdentity<'_>>,
         max_retries: u32,
     ) -> Result<serde_json::Value, SidecarError> {
         let body = self
@@ -194,7 +211,7 @@ impl PythonSidecar {
         &self,
         path: &str,
         trace_id: Option<&str>,
-        auth_headers: Option<(&str, &str, &str, u64, &str)>,
+        auth_headers: Option<SidecarIdentity<'_>>,
         max_retries: u32,
     ) -> Result<Vec<u8>, SidecarError> {
         self.do_request_inner(path, trace_id, auth_headers, max_retries)
@@ -207,7 +224,7 @@ impl PythonSidecar {
         &self,
         path: &str,
         trace_id: Option<&str>,
-        auth_headers: Option<(&str, &str, &str, u64, &str)>,
+        auth_headers: Option<SidecarIdentity<'_>>,
         max_retries: u32,
     ) -> Result<Vec<u8>, SidecarError> {
         if !self.is_available() {
@@ -263,7 +280,7 @@ impl PythonSidecar {
         &self,
         path: &str,
         trace_id: Option<&str>,
-        auth_headers: Option<(&str, &str, &str, u64, &str)>,
+        auth_headers: Option<SidecarIdentity<'_>>,
     ) -> Result<(u16, Vec<u8>), SidecarError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixStream;
@@ -277,11 +294,15 @@ impl PythonSidecar {
         }
 
         // Validate auth headers
-        if let Some((user_id, email, name, _timestamp, signature)) = auth_headers {
-            validate_header_value("X-User-Id", user_id)?;
-            validate_header_value("X-User-Email", email)?;
-            validate_header_value("X-User-Name", name)?;
-            validate_header_value("X-Auth-Signature", signature)?;
+        if let Some(id) = auth_headers {
+            if self.shared_secret.is_none() {
+                return Err(SidecarError::InvalidInput(
+                    "SIDECAR_SHARED_SECRET is not configured".into(),
+                ));
+            }
+            validate_header_value("X-User-Id", id.user_id)?;
+            validate_header_value("X-User-Email", id.email)?;
+            validate_header_value("X-User-Name", id.name)?;
         }
 
         let mut stream = UnixStream::connect(&self.socket_path)
@@ -300,11 +321,29 @@ impl PythonSidecar {
             )
         };
 
-        if let Some((user_id, email, name, timestamp, signature)) = auth_headers {
+        if let Some(id) = auth_headers {
+            let secret = self.shared_secret.as_deref().ok_or_else(|| {
+                SidecarError::InvalidInput("SIDECAR_SHARED_SECRET is not configured".into())
+            })?;
+            // Fresh timestamp and nonce per attempt, so retries are not replays.
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             let nonce = uuid::Uuid::new_v4().to_string();
+            let signature = signing::sign(
+                secret,
+                &signing::SignedFields {
+                    method: "GET",
+                    path,
+                    identity: id,
+                    timestamp,
+                    nonce: &nonce,
+                },
+            )?;
             request.push_str(&format!(
                 "X-User-Id: {}\r\nX-User-Email: {}\r\nX-User-Name: {}\r\nX-Timestamp: {}\r\nX-Nonce: {}\r\nX-Auth-Signature: {}\r\n",
-                user_id, email, name, timestamp, nonce, signature,
+                id.user_id, id.email, id.name, timestamp, nonce, signature,
             ));
         }
 
@@ -544,15 +583,79 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth-val.sock");
         std::fs::File::create(&path).unwrap();
-        let sc = PythonSidecar::new(path, Duration::from_secs(1), 0);
+        let sc = PythonSidecar::new(path, Duration::from_secs(1), 0).with_shared_secret("s");
         // CR in name should be rejected
         let result = sc
             .get_with_auth(
                 "/health",
-                ("user-1", "a@b.com", "bad\nname", 1_712_345_678u64, "abc123"),
+                SidecarIdentity {
+                    user_id: "user-1",
+                    email: "a@b.com",
+                    name: "bad\nname",
+                },
             )
             .await;
         assert!(matches!(result, Err(SidecarError::InvalidInput(_))));
+    }
+
+    #[tokio::test]
+    async fn get_with_auth_requires_shared_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth-nosecret.sock");
+        std::fs::File::create(&path).unwrap();
+        let sc = PythonSidecar::new(path, Duration::from_secs(1), 0);
+        let id = SidecarIdentity {
+            user_id: "u",
+            email: "a@b.com",
+            name: "N",
+        };
+        let result = sc.get_with_auth("/x", id).await;
+        assert!(matches!(result, Err(SidecarError::InvalidInput(_))));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn get_with_auth_sends_verifiable_signature() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let (sc, _dir) = with_mock_server("signed.sock", |mut stream| async move {
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut buf)
+                .await
+                .unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}")
+                .await
+                .unwrap();
+            stream.shutdown().await.ok();
+        })
+        .await;
+        let sc = sc.with_shared_secret("shared");
+        let id = SidecarIdentity {
+            user_id: "u-9",
+            email: "a@b.com",
+            name: "José",
+        };
+        sc.get_with_auth("/notes?limit=5", id).await.unwrap();
+        let req = rx.await.unwrap();
+        let header = |name: &str| {
+            req.lines()
+                .find_map(|l| l.strip_prefix(&format!("{name}: ")))
+                .unwrap()
+                .to_string()
+        };
+        let fields = signing::SignedFields {
+            method: "GET",
+            path: "/notes?limit=5",
+            identity: id,
+            timestamp: header("X-Timestamp").parse().unwrap(),
+            nonce: &header("X-Nonce"),
+        };
+        assert!(signing::verify(
+            "shared",
+            &fields,
+            &header("X-Auth-Signature")
+        ));
     }
 
     /// Spawn a mock Unix socket server that accepts one connection and

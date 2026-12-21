@@ -116,6 +116,10 @@ async fn cleanup_user(database_url: &str, email: &str) {
 #[serial]
 async fn refresh_token_lifecycle() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!(
             "SKIP: DATABASE_URL or REDIS_URL not set/unreachable — skipping token refresh test"
         );
@@ -274,6 +278,10 @@ async fn refresh_token_lifecycle() {
 #[serial]
 async fn refresh_with_invalid_token_returns_401() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set/unreachable");
         return;
     };
@@ -309,6 +317,10 @@ async fn refresh_with_invalid_token_returns_401() {
 #[serial]
 async fn refresh_without_body_returns_401() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set/unreachable");
         return;
     };

@@ -102,6 +102,25 @@ async fn full_state() -> Option<AppState> {
     })
 }
 
+/// A per-request documentation-range peer address. Login brute-force backoff
+/// is keyed by client IP and persists in Redis, so without a distinct peer
+/// every test (and every re-run) shares the "unknown" IP and expected 401s
+/// turn into 429s.
+fn unique_peer() -> axum::extract::ConnectInfo<std::net::SocketAddr> {
+    let n = uuid::Uuid::new_v4().as_u128();
+    let ip = std::net::Ipv6Addr::new(
+        0x2001,
+        0x0db8,
+        (n >> 80) as u16,
+        (n >> 64) as u16,
+        (n >> 48) as u16,
+        (n >> 32) as u16,
+        (n >> 16) as u16,
+        n as u16,
+    );
+    axum::extract::ConnectInfo(std::net::SocketAddr::new(ip.into(), 40000))
+}
+
 fn unique_email(prefix: &str) -> String {
     format!("{prefix}-{}@test.fullstackhex.local", uuid::Uuid::new_v4())
 }
@@ -152,6 +171,10 @@ async fn register_once(app: axum::Router, email: &str, password: &str, name: &st
 #[serial]
 async fn register_duplicate_email_returns_409() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -189,6 +212,10 @@ async fn register_duplicate_email_returns_409() {
 #[serial]
 async fn register_concurrent_duplicate_email_never_returns_500() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -237,6 +264,10 @@ async fn register_concurrent_duplicate_email_never_returns_500() {
 #[serial]
 async fn forgot_password_rejects_invalid_email() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -263,6 +294,10 @@ async fn forgot_password_rejects_invalid_email() {
 #[serial]
 async fn forgot_password_rejects_empty_email() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -289,6 +324,10 @@ async fn forgot_password_rejects_empty_email() {
 #[serial]
 async fn forgot_password_returns_202_for_nonexistent_email() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -321,6 +360,10 @@ async fn forgot_password_returns_202_for_nonexistent_email() {
 #[serial]
 async fn reset_password_rejects_short_password() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -351,6 +394,10 @@ async fn reset_password_rejects_short_password() {
 #[serial]
 async fn reset_password_rejects_empty_token() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -381,6 +428,10 @@ async fn reset_password_rejects_empty_token() {
 #[serial]
 async fn reset_password_rejects_invalid_token() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -411,6 +462,10 @@ async fn reset_password_rejects_invalid_token() {
 #[serial]
 async fn forgot_password_creates_reset_token_for_existing_user() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -467,6 +522,10 @@ async fn forgot_password_creates_reset_token_for_existing_user() {
 #[serial]
 async fn reset_password_full_flow_with_seeded_token() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -544,6 +603,7 @@ async fn reset_password_full_flow_with_seeded_token() {
             Request::builder()
                 .method("POST")
                 .uri("/auth/login")
+                .extension(unique_peer())
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&serde_json::json!({
@@ -565,6 +625,7 @@ async fn reset_password_full_flow_with_seeded_token() {
             Request::builder()
                 .method("POST")
                 .uri("/auth/login")
+                .extension(unique_peer())
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&serde_json::json!({
@@ -612,6 +673,10 @@ async fn reset_password_full_flow_with_seeded_token() {
 #[serial]
 async fn delete_account_returns_401_without_auth() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -635,6 +700,10 @@ async fn delete_account_returns_401_without_auth() {
 #[serial]
 async fn delete_account_full_flow() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -690,6 +759,7 @@ async fn delete_account_full_flow() {
             Request::builder()
                 .method("POST")
                 .uri("/auth/login")
+                .extension(unique_peer())
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     serde_json::to_vec(&serde_json::json!({
@@ -711,6 +781,10 @@ async fn delete_account_full_flow() {
 #[serial]
 async fn oauth_callback_rejects_invalid_provider() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -734,6 +808,10 @@ async fn oauth_callback_rejects_invalid_provider() {
 #[serial]
 async fn oauth_callback_rejects_missing_state_and_code() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };
@@ -759,6 +837,10 @@ async fn oauth_callback_rejects_missing_state_and_code() {
 #[serial]
 async fn oauth_callback_rejects_invalid_state() {
     let Some(state) = full_state().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
         eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
         return;
     };

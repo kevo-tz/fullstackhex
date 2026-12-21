@@ -83,34 +83,36 @@ mod tests {
         assert_eq!(deserialized.updated_at, note.updated_at);
     }
 
+    // Each test uses its own variable: tests run in parallel and share the
+    // process environment.
     #[test]
     fn env_bool_truthy_values() {
-        unsafe { std::env::set_var("_TEST_FEATURE", "true") };
-        assert!(FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::set_var("_TEST_FEATURE", "TRUE") };
-        assert!(FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::set_var("_TEST_FEATURE", "True") };
-        assert!(FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::set_var("_TEST_FEATURE", "1") };
-        assert!(FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::remove_var("_TEST_FEATURE") };
+        unsafe { std::env::set_var("_TEST_FEATURE_TRUTHY", "true") };
+        assert!(FeatureFlags::env_bool("_TEST_FEATURE_TRUTHY"));
+        unsafe { std::env::set_var("_TEST_FEATURE_TRUTHY", "TRUE") };
+        assert!(FeatureFlags::env_bool("_TEST_FEATURE_TRUTHY"));
+        unsafe { std::env::set_var("_TEST_FEATURE_TRUTHY", "True") };
+        assert!(FeatureFlags::env_bool("_TEST_FEATURE_TRUTHY"));
+        unsafe { std::env::set_var("_TEST_FEATURE_TRUTHY", "1") };
+        assert!(FeatureFlags::env_bool("_TEST_FEATURE_TRUTHY"));
+        unsafe { std::env::remove_var("_TEST_FEATURE_TRUTHY") };
     }
 
     #[test]
     fn env_bool_falsy_values() {
-        unsafe { std::env::set_var("_TEST_FEATURE", "false") };
-        assert!(!FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::set_var("_TEST_FEATURE", "FALSE") };
-        assert!(!FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::set_var("_TEST_FEATURE", "0") };
-        assert!(!FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::set_var("_TEST_FEATURE", "") };
-        assert!(!FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::set_var("_TEST_FEATURE", "yes") };
-        assert!(!FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::set_var("_TEST_FEATURE", "random") };
-        assert!(!FeatureFlags::env_bool("_TEST_FEATURE"));
-        unsafe { std::env::remove_var("_TEST_FEATURE") };
-        assert!(!FeatureFlags::env_bool("_TEST_FEATURE"));
+        unsafe { std::env::set_var("_TEST_FEATURE_FALSY", "false") };
+        assert!(!FeatureFlags::env_bool("_TEST_FEATURE_FALSY"));
+        unsafe { std::env::set_var("_TEST_FEATURE_FALSY", "FALSE") };
+        assert!(!FeatureFlags::env_bool("_TEST_FEATURE_FALSY"));
+        unsafe { std::env::set_var("_TEST_FEATURE_FALSY", "0") };
+        assert!(!FeatureFlags::env_bool("_TEST_FEATURE_FALSY"));
+        unsafe { std::env::set_var("_TEST_FEATURE_FALSY", "") };
+        assert!(!FeatureFlags::env_bool("_TEST_FEATURE_FALSY"));
+        unsafe { std::env::set_var("_TEST_FEATURE_FALSY", "yes") };
+        assert!(!FeatureFlags::env_bool("_TEST_FEATURE_FALSY"));
+        unsafe { std::env::set_var("_TEST_FEATURE_FALSY", "random") };
+        assert!(!FeatureFlags::env_bool("_TEST_FEATURE_FALSY"));
+        unsafe { std::env::remove_var("_TEST_FEATURE_FALSY") };
+        assert!(!FeatureFlags::env_bool("_TEST_FEATURE_FALSY"));
     }
 }

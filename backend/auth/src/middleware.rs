@@ -177,11 +177,14 @@ pub async fn auth_middleware(
         }
     };
 
-    // JWT blacklist check
-    if let (Some(user), Some(redis)) = (&auth_user, &redis) {
+    // JWT blacklist check. Cookie sessions carry no JTI (logout destroys the
+    // session itself), so skip the Redis round-trip for them.
+    if let (Some(user), Some(redis)) = (&auth_user, &redis)
+        && !user.jti.is_empty()
+    {
         // Fast path: in-process blacklist cache avoids a Redis round-trip
         // per authenticated request for repeat tokens.
-        if !user.jti.is_empty() && blacklisted_in_process(&user.jti) {
+        if blacklisted_in_process(&user.jti) {
             tracing::debug!(
                 jti = %user.jti,
                 user_id = %user.user_id,
@@ -209,11 +212,9 @@ pub async fn auth_middleware(
                     user_id = %user.user_id,
                     "blacklisted token rejected"
                 );
-                if !user.jti.is_empty() {
-                    let expiry = Instant::now()
-                        + std::time::Duration::from_secs(auth_service.config.jwt_expiry);
-                    cache_blacklisted(&user.jti, expiry);
-                }
+                let expiry =
+                    Instant::now() + std::time::Duration::from_secs(auth_service.config.jwt_expiry);
+                cache_blacklisted(&user.jti, expiry);
                 return next.run(req).await;
             }
             None if auth_service.config.fail_open_on_redis_error => {

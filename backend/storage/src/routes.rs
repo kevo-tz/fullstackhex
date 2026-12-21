@@ -115,6 +115,11 @@ pub async fn list(
     auth_user: AuthUser,
     Query(query): Query<ListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if let Some(p) = query.prefix.as_deref()
+        && !p.is_empty()
+    {
+        validate_storage_key(p)?;
+    }
     let prefix = query
         .prefix
         .map(|p| user_key(&auth_user.user_id, &p))
@@ -197,6 +202,8 @@ pub async fn upload_part(
     Path((key, upload_id, part_number)): Path<(String, String, u32)>,
     body: Body,
 ) -> Result<impl IntoResponse, ApiError> {
+    validate_storage_key(&key)?;
+    validate_upload_id(&upload_id)?;
     let key = user_key(&auth_user.user_id, &key);
     let stream = body.into_data_stream();
     let part = super::client::upload_part_streaming(
@@ -218,6 +225,8 @@ pub async fn complete_multipart(
     Path((key, upload_id)): Path<(String, String)>,
     Json(body): Json<MultipartCompleteRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    validate_storage_key(&key)?;
+    validate_upload_id(&upload_id)?;
     let key = user_key(&auth_user.user_id, &key);
     super::client::complete_multipart_upload(
         &state.client,
@@ -236,6 +245,8 @@ pub async fn abort_multipart(
     auth_user: AuthUser,
     Path((key, upload_id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
+    validate_storage_key(&key)?;
+    validate_upload_id(&upload_id)?;
     let key = user_key(&auth_user.user_id, &key);
     super::client::abort_multipart_upload(&state.client, &state.config, &key, &upload_id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -260,6 +271,23 @@ fn validate_storage_key(key: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Validate a multipart upload ID before it is placed in an S3 query string.
+///
+/// Upload IDs are opaque, but they must not carry characters that would add
+/// or end query parameters (`&`, `#`, `?`), pre-encoded sequences (`%`), or
+/// whitespace/control characters.
+fn validate_upload_id(upload_id: &str) -> Result<(), ApiError> {
+    let bad = upload_id.is_empty()
+        || upload_id.len() > 1024
+        || upload_id
+            .chars()
+            .any(|c| matches!(c, '&' | '#' | '?' | '%') || c.is_whitespace() || c.is_control());
+    if bad {
+        return Err(ApiError::ValidationError("Invalid upload id".to_string()));
+    }
+    Ok(())
+}
+
 /// Prefix a storage key with the user's namespace.
 fn user_key(user_id: &str, key: &str) -> String {
     format!("users/{}/{}", user_id, key)
@@ -268,6 +296,71 @@ fn user_key(user_id: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_key_rejects_parent_dir() {
+        assert!(validate_storage_key("../../users/other/x").is_err());
+        assert!(validate_storage_key("a/..%2F..%2Fb").is_err());
+        assert!(validate_storage_key("a/b.txt").is_ok());
+    }
+
+    #[test]
+    fn upload_id_rejects_query_injection() {
+        assert!(validate_upload_id("abc&partNumber=1").is_err());
+        assert!(validate_upload_id("abc#x").is_err());
+        assert!(validate_upload_id("abc%26").is_err());
+        assert!(validate_upload_id("a b").is_err());
+        assert!(validate_upload_id("").is_err());
+        assert!(validate_upload_id("VXBsb2FkSUQ.x_y-z=+/").is_ok());
+    }
+
+    #[tokio::test]
+    async fn multipart_handlers_reject_traversal_keys() {
+        let state = StorageState {
+            client: reqwest::Client::new(),
+            config: crate::StorageConfig {
+                endpoint: "http://127.0.0.1:9".to_string(),
+                public_endpoint: "http://127.0.0.1:9".to_string(),
+                access_key: "k".to_string(),
+                secret_key: "s".to_string(),
+                bucket: "b".to_string(),
+                region: "us-east-1".to_string(),
+                auto_create_bucket: false,
+            },
+        };
+        let user = || auth::middleware::AuthUser {
+            user_id: "user-1".to_string(),
+            email: "a@b.com".to_string(),
+            name: None,
+            provider: "local".to_string(),
+            jti: String::new(),
+            session_id: None,
+        };
+        let evil = "../../users/victim/x".to_string();
+        let r = abort_multipart(
+            State(state.clone()),
+            user(),
+            Path((evil.clone(), "id".to_string())),
+        )
+        .await;
+        assert!(matches!(r, Err(ApiError::ValidationError(_))));
+        let r = complete_multipart(
+            State(state.clone()),
+            user(),
+            Path((evil.clone(), "id".to_string())),
+            Json(MultipartCompleteRequest { parts: vec![] }),
+        )
+        .await;
+        assert!(matches!(r, Err(ApiError::ValidationError(_))));
+        let r = upload_part(
+            State(state),
+            user(),
+            Path((evil, "id".to_string(), 1)),
+            Body::empty(),
+        )
+        .await;
+        assert!(matches!(r, Err(ApiError::ValidationError(_))));
+    }
 
     #[test]
     fn user_key_prefixes_with_user_id() {

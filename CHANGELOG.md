@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Security
+- **Multipart storage routes validate the key and upload ID**: `PUT /storage/multipart/{key}/{upload_id}/part/{n}`, `.../complete` and `DELETE /storage/multipart/{key}/{upload_id}` now apply the same path-traversal check as the other storage routes. Previously a `..` key escaped the `users/{id}/` prefix once the S3 URL was built. The upload ID is rejected if it carries `&`, `#`, `?`, `%`, whitespace or control characters, which would change the signed S3 query. `GET /storage?prefix=` validates the prefix too.
+
+### Changed
+- **No Redis blacklist lookup for cookie sessions**: cookie-authenticated requests carry no JWT ID, so the per-request `blacklist:` lookup with an empty key is skipped.
+
 ## [0.14.7] - 2026-08-14
 
 ### Security

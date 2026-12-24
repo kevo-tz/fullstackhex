@@ -37,7 +37,9 @@ updates:
         update-types:
           - "patch"
 
-  - package-ecosystem: "npm"
+  # "npm" cannot update bun.lock and fails. For Bun, Dependabot offers version
+  # updates only, no security updates: run `bun audit` for those.
+  - package-ecosystem: "bun"
     directory: "/frontend"
     schedule:
       interval: "weekly"

@@ -10,10 +10,9 @@ import json
 import logging
 import time
 
+import pytest
 from fastapi import Request
 from starlette.responses import Response
-
-import pytest
 
 from app.main import hmac_auth_middleware
 

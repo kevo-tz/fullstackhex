@@ -1,26 +1,26 @@
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
-from fastapi import FastAPI, Request, Response
-import hmac
 import hashlib
-from importlib.metadata import version
-import logging
+import hmac
 import json
+import logging
 import os
 import re
 import sys
 import time
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from importlib.metadata import PackageNotFoundError, version
 
 import redis.asyncio as aioredis
-
+from fastapi import FastAPI, Request, Response
 from prometheus_client import (
+    CONTENT_TYPE_LATEST,
     Counter,
     Histogram,
     generate_latest,
-    CONTENT_TYPE_LATEST,
 )
 
+logger = logging.getLogger("py-api")
 
 redis_client: aioredis.Redis | None = None
 
@@ -41,8 +41,8 @@ async def lifespan(_app: FastAPI):
     )
     try:
         await redis_client.ping()
-    except Exception as e:
-        logging.warning("Redis connection failed — HMAC nonce dedup disabled: %s", e)
+    except Exception as e:  # noqa: BLE001 — any Redis failure must degrade, not block startup
+        logger.warning("Redis connection failed — HMAC nonce dedup disabled: %s", e)
         redis_client = None
     yield
     if redis_client is not None:
@@ -67,7 +67,7 @@ class Settings:
     def __init__(self) -> None:
         secret = os.environ.get("SIDECAR_SHARED_SECRET", "")
         if not secret:
-            logging.warning("SIDECAR_SHARED_SECRET is empty — all requests will be rejected")
+            logger.warning("SIDECAR_SHARED_SECRET is empty — all requests will be rejected")
         self.shared_secret: str = secret
         self.fail_open_on_redis_error: bool = _env_bool(
             "SIDECAR_FAIL_OPEN_ON_REDIS_ERROR", default=True
@@ -97,7 +97,7 @@ PYTHON_REQUEST_DURATION = Histogram(
 # Cache py-api version at module level — avoids importlib.metadata lookup per request
 try:
     PY_API_VERSION = version("py-api")
-except Exception:
+except PackageNotFoundError:
     PY_API_VERSION = "0.0.0"
 
 
@@ -105,7 +105,7 @@ class JsonFormatter(logging.Formatter):
     """Structured JSON log formatter for production logging."""
 
     def format(self, record: logging.LogRecord) -> str:
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         obj = {
             "timestamp": ts,
             "level": record.levelname.lower(),
@@ -132,9 +132,6 @@ def setup_logging() -> None:
     root.addHandler(handler)
     level_name = os.environ.get("PYTHON_LOG_LEVEL", "INFO").upper()
     root.setLevel(getattr(logging, level_name, logging.INFO))
-
-
-logger = logging.getLogger("py-api")
 
 
 _UUID_PATTERN = re.compile(r"/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -295,7 +292,7 @@ async def _validate_hmac(
             nonce_key = f"hmac:nonce:{nonce}"
             try:
                 set_ok = await redis_client.set(nonce_key, "1", nx=True, ex=90)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — fail-open/closed policy covers every error
                 if settings.fail_open_on_redis_error:
                     logger.warning(
                         "HMAC: Redis error — skipping nonce dedup (fail-open): %s",

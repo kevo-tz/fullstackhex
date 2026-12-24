@@ -1,7 +1,8 @@
-import pytest
 import logging
 import os
 import sys
+
+import pytest
 
 
 @pytest.fixture(autouse=True)

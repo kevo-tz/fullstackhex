@@ -9,8 +9,8 @@ These are skipped in normal test runs.
 
 import os
 
-import pytest
 import httpx
+import pytest
 
 
 @pytest.mark.integration

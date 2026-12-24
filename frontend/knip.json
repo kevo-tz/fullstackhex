@@ -10,5 +10,5 @@
     "src/**/*.astro",
     "tests/**/*.test.ts"
   ],
-  "ignoreDependencies": []
+  "ignoreDependencies": ["zod"]
 }

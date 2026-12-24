@@ -19,7 +19,8 @@ ENV PUBLIC_API_URL=${PUBLIC_API_URL}
 
 RUN cd frontend && bun run build
 
-# Leave only what the server needs at runtime
+# Leave only what the server needs at runtime. The built server imports zod
+# itself, so package.json names it: else it can end up below astro, out of reach.
 RUN cd frontend && rm -rf node_modules && bun install --frozen-lockfile --production
 
 # Stage2: Runtime - Run the Astro SSR Node server

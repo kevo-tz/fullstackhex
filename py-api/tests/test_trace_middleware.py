@@ -1,6 +1,7 @@
 """Tests for trace middleware and metrics endpoint."""
 
 from fastapi.testclient import TestClient
+from prometheus_client import CONTENT_TYPE_LATEST
 
 from app.main import app
 
@@ -45,7 +46,7 @@ def test_metrics_endpoint_returns_prometheus_format() -> None:
     response = client.get("/metrics")
 
     assert response.status_code == 200
-    assert response.headers["content-type"] == "text/plain; version=0.0.4; charset=utf-8"
+    assert response.headers["content-type"] == CONTENT_TYPE_LATEST
     body = response.text
     assert "# HELP python_requests_total" in body
     assert "# TYPE python_requests_total counter" in body

@@ -1,4 +1,6 @@
 version: 2
+# New versions wait two weeks (cooldown), so that a bad or hijacked release is
+# noticed first. The libraries that an update brings along can still be newer.
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -7,6 +9,8 @@ updates:
       day: "monday"
       time: "06:00"
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 14
 
   - package-ecosystem: "cargo"
     directory: "/backend"
@@ -15,6 +19,8 @@ updates:
       day: "monday"
       time: "06:10"
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 14
     groups:
       rust-patch:
         patterns:
@@ -30,6 +36,8 @@ updates:
       day: "monday"
       time: "06:20"
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 14
     groups:
       python-patch:
         patterns:
@@ -46,6 +54,8 @@ updates:
       day: "monday"
       time: "06:30"
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 14
     groups:
       frontend-patch:
         patterns:
@@ -60,6 +70,8 @@ updates:
       day: "monday"
       time: "06:40"
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 14
     # A new Python version needs the CI job and py-api/uv.lock changed with it
     ignore:
       - dependency-name: "python"

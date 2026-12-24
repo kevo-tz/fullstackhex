@@ -287,6 +287,20 @@ async fn issue_tokens(
     ))
 }
 
+const INTERNAL: &str = "Internal server error";
+
+/// For `map_err` after a query: logs the reason under `context` and answers
+/// `message`, or 503 when the database is busy or down.
+fn query_failed(
+    context: &'static str,
+    message: &'static str,
+) -> impl FnOnce(sqlx::Error) -> ApiError {
+    move |e| {
+        tracing::error!(error = %e, "{context}");
+        ApiError::from_query(&e, message)
+    }
+}
+
 /// Whether the user's tokens were revoked at or after `auth_ms`.
 async fn revoked_since(state: &AuthState, user_id: &str, auth_ms: u64) -> Result<bool, ApiError> {
     let revoked_at = state.redis.user_tokens_revoked_at(user_id).await?;
@@ -312,7 +326,9 @@ async fn blacklist_access_tokens(
     let cookie_jti = super::cookies::parse_cookie_value(cookies, "access_token")
         .and_then(|t| state.auth.jwt.validate_token(t).ok())
         .map(|claims| claims.jti);
-    let ttl = Duration::from_secs(state.auth.config.jwt_expiry);
+    // A token is accepted for 60 s after it expires, and the clock of the server
+    // that issued it may be ahead: keep its ID longer than that.
+    let ttl = Duration::from_secs(state.auth.config.jwt_expiry + 120);
     for jti in [auth_user.map(|u| &u.jti), cookie_jti.as_ref()]
         .into_iter()
         .flatten()
@@ -361,10 +377,7 @@ pub async fn register(
         .bind(&body.email)
         .fetch_optional(&state.db)
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "database query failed");
-            ApiError::InternalError("Internal server error".to_string())
-        })?;
+        .map_err(query_failed("database query failed", INTERNAL))?;
 
     if existing.is_some() {
         return Err(ApiError::Conflict("Email already registered".to_string()));
@@ -394,8 +407,7 @@ pub async fn register(
             {
                 return ApiError::Conflict("Email already registered".to_string());
             }
-            tracing::error!(error = %e, "database query failed");
-            ApiError::InternalError("Internal server error".to_string())
+            query_failed("database query failed", INTERNAL)(e)
         })?;
 
     let (headers, response) = issue_tokens(
@@ -477,10 +489,7 @@ pub async fn login(
             .bind(&body.email)
             .fetch_optional(&state.db)
             .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "database query failed");
-                ApiError::InternalError("Internal server error".to_string())
-            })?
+            .map_err(query_failed("database query failed", INTERNAL))?
         } else {
             None
         };
@@ -653,10 +662,7 @@ pub async fn forgot_password(
         .bind(&body.email)
         .fetch_optional(&state.db)
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "forgot-password query failed");
-            ApiError::InternalError("Internal server error".to_string())
-        })?;
+        .map_err(query_failed("forgot-password query failed", INTERNAL))?;
 
     if let Some((user_id,)) = user {
         // Generate reset token and store in Redis with TTL
@@ -723,6 +729,11 @@ pub async fn reset_password(
         .await
         .map_err(|e| ApiError::InternalError(format!("Password hashing task failed: {e}")))??;
 
+    // First a database connection, so that a busy database (503) leaves the
+    // token for another try
+    let mut db = (state.db.acquire().await)
+        .map_err(query_failed("no connection for a password reset", INTERNAL))?;
+
     // Consume the token: of several requests racing with it, only one gets here
     let user_id: String = state
         .redis
@@ -736,12 +747,10 @@ pub async fn reset_password(
     )
     .bind(&password_hash)
     .bind(&user_id)
-    .execute(&state.db)
+    .execute(&mut *db)
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "reset-password update failed");
-        ApiError::InternalError("Internal server error".to_string())
-    })?;
+    .map_err(query_failed("reset-password update failed", INTERNAL))?;
+    drop(db);
 
     if result.rows_affected() == 0 {
         return Err(ApiError::Unauthorized(
@@ -782,6 +791,11 @@ pub async fn refresh(
         ApiError::Unauthorized("Invalid or expired refresh token".to_string())
     };
 
+    // First a database connection, so that a busy database (503) leaves the
+    // token for another try instead of ending the login
+    let mut db = (state.db.acquire().await)
+        .map_err(query_failed("no connection for a token refresh", INTERNAL))?;
+
     // Atomically read and delete the refresh token (prevents token family leak)
     let stored = state
         .redis
@@ -797,12 +811,10 @@ pub async fn refresh(
     let user: Option<(String, String, Option<String>, String)> =
         sqlx::query_as("SELECT id::text, email, name, provider FROM users WHERE id = $1::uuid")
             .bind(user_id)
-            .fetch_optional(&state.db)
+            .fetch_optional(&mut *db)
             .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "database query failed");
-                ApiError::InternalError("Internal server error".to_string())
-            })?;
+            .map_err(query_failed("database query failed", INTERNAL))?;
+    drop(db);
 
     let (user_id, email, name, provider) =
         user.ok_or_else(|| ApiError::Unauthorized("Invalid credentials".to_string()))?;
@@ -876,10 +888,10 @@ pub async fn delete_account(
         .bind(&auth_user.user_id)
         .execute(&state.db)
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "delete user failed");
-            ApiError::InternalError("Failed to delete account".to_string())
-        })?;
+        .map_err(query_failed(
+            "delete user failed",
+            "Failed to delete account",
+        ))?;
 
     // The account is gone either way, so a Redis failure must not be reported
     // as a failed deletion.
@@ -1089,10 +1101,7 @@ async fn complete_oauth(
     .bind(provider.to_string())
     .fetch_optional(&state.db)
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "database query failed during OAuth callback");
-        ApiError::InternalError("Internal server error".to_string())
-    })?
+    .map_err(query_failed("database query failed during OAuth callback", INTERNAL))?
     .ok_or_else(|| {
         tracing::warn!(provider = %provider, "OAuth email belongs to an account with another sign-in method");
         ApiError::Conflict(

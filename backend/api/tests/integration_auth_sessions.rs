@@ -22,6 +22,7 @@ struct TestApp {
     app: Router,
     redis: Arc<cache::RedisClient>,
     pool: sqlx::PgPool,
+    auth: Arc<auth::AuthService>,
 }
 
 async fn test_app() -> Option<TestApp> {
@@ -95,7 +96,7 @@ async fn connect() -> Option<TestApp> {
             user_connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
             per_user_max: 10,
         }),
-        auth: Some(auth),
+        auth: Some(auth.clone()),
         storage: None,
         prometheus_handle: init_metrics_recorder(),
         allowed_origin: None,
@@ -104,6 +105,7 @@ async fn connect() -> Option<TestApp> {
         app: router_with_state(state),
         redis,
         pool,
+        auth,
     })
 }
 
@@ -415,6 +417,77 @@ async fn deleting_a_new_account_revokes_the_token_at_once() {
         bearer_me_status(&t.app, &browser.access_token).await,
         StatusCode::UNAUTHORIZED
     );
+}
+
+/// A busy database (503) must not use up the token: the next try works.
+#[tokio::test]
+#[serial]
+async fn a_busy_database_leaves_refresh_and_reset_tokens_usable() {
+    let Some(t) = test_app().await else { return };
+    let email = unique_email("busy-tokens");
+    let browser = register(&t.app, &email).await;
+    let reset_token = uuid::Uuid::new_v4().to_string();
+    let ttl = Duration::from_secs(60);
+    t.redis
+        .cache_set("reset", &reset_token, &browser.user_id, ttl)
+        .await
+        .unwrap();
+    let refresh = || cookie_request(&browser, Method::POST, "/auth/refresh");
+    let reset = || {
+        let body = json!({ "token": reset_token, "password": "another-password-1" }); // pragma: allowlist secret
+        json_request("/auth/reset-password", &body)
+    };
+
+    let mut taken = Vec::new();
+    for _ in 0..5 {
+        taken.push(t.pool.acquire().await.unwrap());
+    }
+    for request in [refresh(), reset()] {
+        let reply = send(&t.app, request).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    drop(taken);
+    for request in [refresh(), reset()] {
+        let reply = send(&t.app, request).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    delete_user(&t.pool, &email).await;
+}
+
+/// The clock of the server that issued a token may be ahead of the one that
+/// records the revocation, so the caller's own tokens also end by their ID.
+#[tokio::test]
+#[serial]
+async fn deleting_the_account_ends_the_callers_tokens_whatever_their_time() {
+    let Some(t) = test_app().await else { return };
+    let in_30_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 30_000;
+    for by_cookie in [false, true] {
+        let email = unique_email("delete-ahead");
+        let mut browser = register(&t.app, &email).await;
+        let token = t
+            .auth
+            .jwt
+            .create_token_for_login(&browser.user_id, &email, None, "local", in_30_s)
+            .unwrap();
+        assert_eq!(bearer_me_status(&t.app, &token).await, StatusCode::OK);
+        let request = if by_cookie {
+            browser.cookies.insert("access_token".into(), token.clone());
+            cookie_request(&browser, Method::DELETE, "/auth/me")
+        } else {
+            bearer_request(&token, Method::DELETE, "/auth/me")
+        };
+        let reply = send(&t.app, request).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            bearer_me_status(&t.app, &token).await,
+            StatusCode::UNAUTHORIZED,
+            "by_cookie: {by_cookie}"
+        );
+    }
 }
 
 #[tokio::test]

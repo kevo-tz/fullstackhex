@@ -43,7 +43,7 @@ pub(crate) fn parse_env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
 pub(crate) fn db_err(e: sqlx::Error, context: &'static str) -> domain::error::ApiError {
     tracing::warn!(error = %e, "{context}");
     ::metrics::counter!("notes_query_errors_total").increment(1);
-    domain::error::ApiError::InternalError(context.into())
+    domain::error::ApiError::from_query(&e, context)
 }
 
 /// Newtype to carry DEV_USER_ID via request extensions.

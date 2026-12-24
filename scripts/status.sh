@@ -38,7 +38,7 @@ check_pid() {
     local health
     health="-"
     if [ -n "$port" ] && [ "$port" != "-" ]; then
-        # The API waits up to 2 s for each service that it checks
+        # The API waits up to 3 s for the services that it checks
         health=$(curl -sk --max-time 5 "$API_BASE$port" 2>/dev/null \
             | grep -o '"status":"[^"]*"' | head -1 \
             | sed 's/"status":"//;s/"//' 2>/dev/null || echo "-")

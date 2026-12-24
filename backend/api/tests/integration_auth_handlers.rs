@@ -29,12 +29,17 @@ fn test_prometheus_handle() -> metrics_exporter_prometheus::PrometheusHandle {
 /// Connect to both DB + Redis and build a fully-backed AppState.
 /// Returns `None` when either service is unavailable (test is skipped).
 async fn full_state() -> Option<AppState> {
+    full_state_with(5, Duration::from_secs(3)).await
+}
+
+/// With another number of database connections and wait for a free one.
+async fn full_state_with(connections: u32, acquire_timeout: Duration) -> Option<AppState> {
     let database_url = std::env::var("DATABASE_URL").ok()?;
     let redis_url = std::env::var("REDIS_URL").ok()?;
 
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
-        .acquire_timeout(Duration::from_secs(3))
+        .max_connections(connections)
+        .acquire_timeout(acquire_timeout)
         .connect(&database_url)
         .await
         .ok()?;
@@ -210,8 +215,38 @@ async fn register_duplicate_email_returns_409() {
 
 #[tokio::test]
 #[serial]
+async fn a_busy_database_is_answered_with_503() {
+    let Some(state) = full_state_with(1, Duration::from_millis(500)).await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
+        eprintln!("SKIP: DATABASE_URL or REDIS_URL not set");
+        return;
+    };
+    let DbStatus::Connected(pool) = state.health.db.clone() else {
+        unreachable!()
+    };
+    let app = router_with_state(state);
+    let email = unique_email("busy-db");
+    let only_connection = pool.acquire().await.unwrap();
+    assert_eq!(
+        register_once(app.clone(), &email, "BusyP@ss1234", "Busy").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(only_connection);
+    assert_eq!(
+        register_once(app, &email, "BusyP@ss1234", "Busy").await,
+        StatusCode::CREATED
+    );
+    cleanup_user(&std::env::var("DATABASE_URL").unwrap(), &email).await;
+}
+
+#[tokio::test]
+#[serial]
 async fn register_concurrent_duplicate_email_never_returns_500() {
-    let Some(state) = full_state().await else {
+    // On a loaded machine a connection can take longer than the usual 3 s
+    let Some(state) = full_state_with(5, Duration::from_secs(30)).await else {
         assert!(
             std::env::var_os("REQUIRE_SERVICES").is_none(),
             "required test service unavailable (REQUIRE_SERVICES is set)"

@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Pub/sub subscribers received the messages of every channel** and stopped for good after a burst or a lost connection.
 - **`/health` called storage `ok` without asking it**: it now needs an answer within 2 seconds, valid credentials and the bucket.
 - **The Python sidecar image installed the newest libraries on Python 3.15**, which no test had run. It now has Python 3.14 and the versions of `uv.lock`, like CI.
+- **An overloaded database gave `500 Internal server error`**: when no connection is free in time, `/auth` and `/notes` now answer 503 "Try again in a moment".
+- **`/health` waited 5 seconds for a silent Python sidecar or Redis**, as long as the container health check allows: now 2.
 - **Maintenance mode and request metrics missed `/auth`, `/storage` and `/notes`.**
 - **`install.sh` deleted an existing folder** with the name of the new project. It also accepted every tool version, and `--dry-run` crashed.
 - **`scripts/restore.sh` did not restore Redis**: Redis overwrote the copied dump. A failing PostgreSQL restore left half a database; it is now one transaction. A damaged dump leaves the current Redis data in place. `backup.sh` and `restore.sh` were not executable.

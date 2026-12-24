@@ -140,9 +140,12 @@ Requires `uv` (installed in Step 1 of SETUP.md).
 
 ```python
 # app/main.py
+from importlib.metadata import version
+
 from fastapi import FastAPI
 
 app = FastAPI()
+PY_API_VERSION = version("py-api")
 
 
 @app.get("/health")

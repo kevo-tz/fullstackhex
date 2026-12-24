@@ -21,6 +21,11 @@ const HEALTH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
 /// herd under partial outage while still recovering quickly.
 const HEALTH_ERROR_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the checks of Redis and the Python sidecar wait. Their own limits
+/// are 5 s, the same as the container health check of this API, which must not
+/// fail because another service is silent.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 static NO_CACHE_HEADERS: OnceLock<HeaderMap> = OnceLock::new();
 
 fn no_cache() -> HeaderMap {
@@ -216,10 +221,14 @@ pub(crate) async fn health_redis_value(state: &HealthState) -> serde_json::Value
         return cached_val.clone();
     }
     let value = match &state.redis {
-        Some(redis) => match redis.ping().await {
-            Ok(()) => json!({ "status": "ok" }),
-            Err(e) => {
+        Some(redis) => match tokio::time::timeout(PROBE_TIMEOUT, redis.ping()).await {
+            Ok(Ok(())) => json!({ "status": "ok" }),
+            Ok(Err(e)) => {
                 tracing::warn!(error = %e, "health check: Redis ping failed");
+                json!({ "status": "error" })
+            }
+            Err(_) => {
+                tracing::warn!("health check: Redis is silent");
                 json!({ "status": "error" })
             }
         },
@@ -304,9 +313,13 @@ pub(crate) async fn health_python_value(state: &HealthState) -> serde_json::Valu
     {
         return cached_val.clone();
     }
-    let value = match state.sidecar.health_quick().await {
-        Ok(v) => format_health_value(&v),
-        Err(e) => sidecar_error_json(&e),
+    let value = match tokio::time::timeout(PROBE_TIMEOUT, state.sidecar.health_quick()).await {
+        Ok(Ok(v)) => format_health_value(&v),
+        Ok(Err(e)) => sidecar_error_json(&e),
+        Err(_) => {
+            tracing::warn!("health check: Python sidecar is silent");
+            json!({ "status": "unavailable" })
+        }
     };
     // Cache both healthy and failed checks — failed ones use a longer TTL so
     // a down sidecar doesn't trigger a probe storm on every poll.
@@ -378,6 +391,20 @@ mod tests {
             Duration::from_secs(1),
             0,
         )
+    }
+
+    #[tokio::test]
+    async fn a_silent_sidecar_does_not_hold_up_the_answer() {
+        let path = std::env::temp_dir().join(format!("silent-{}.sock", uuid::Uuid::new_v4()));
+        // Accepts connections and never answers
+        let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let mut state = health_state_with(DbStatus::NotConfigured, None, None, None);
+        state.sidecar = py_sidecar::PythonSidecar::new(&path, Duration::from_secs(30), 0);
+        let start = Instant::now();
+        let value = health_python_value(&state).await;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(value["status"], "unavailable");
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 
     fn health_state_with(

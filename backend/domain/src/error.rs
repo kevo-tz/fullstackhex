@@ -66,6 +66,20 @@ impl From<cache::CacheError> for ApiError {
 }
 
 #[cfg(feature = "sqlx-conv")]
+impl ApiError {
+    /// A failed query, with `message` for the client. A database that gives no
+    /// connection in time is busy or down: 503, not 500, as trying again helps.
+    pub fn from_query(e: &sqlx::Error, message: &str) -> Self {
+        match e {
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => ApiError::ServiceUnavailable(
+                "The database is not available. Try again in a moment.".to_string(),
+            ),
+            _ => ApiError::InternalError(message.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "sqlx-conv")]
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         match &e {
@@ -294,6 +308,16 @@ mod sqlx_conv_tests {
     fn sqlx_error_not_found_converts_to_not_found() {
         let err = ApiError::from(sqlx::Error::RowNotFound);
         assert!(matches!(err, ApiError::NotFound(_)));
+    }
+
+    #[test]
+    fn only_a_missing_connection_is_service_unavailable() {
+        for e in [sqlx::Error::PoolTimedOut, sqlx::Error::PoolClosed] {
+            let err = ApiError::from_query(&e, "failed");
+            assert!(matches!(err, ApiError::ServiceUnavailable(_)));
+        }
+        let err = ApiError::from_query(&sqlx::Error::Protocol("secret".into()), "failed");
+        assert!(matches!(err, ApiError::InternalError(m) if m == "failed"));
     }
 
     #[test]

@@ -288,6 +288,26 @@ async fn cookie_logout_revokes_every_credential_the_browser_held() {
 
 #[tokio::test]
 #[serial]
+async fn logout_with_a_bearer_header_ends_the_cookie_session_too() {
+    let Some(t) = test_app().await else { return };
+    let email = unique_email("logout-both");
+    let browser = register(&t.app, &email).await;
+    let mut request = cookie_request(&browser, Method::POST, "/auth/logout");
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", browser.access_token).parse().unwrap(),
+    );
+    let reply = send(&t.app, request).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+
+    let mut copied = browser.clone();
+    copied.cookies.retain(|name, _| name == "session");
+    assert_eq!(me_status(&t.app, &copied).await, StatusCode::UNAUTHORIZED);
+    delete_user(&t.pool, &email).await;
+}
+
+#[tokio::test]
+#[serial]
 async fn logout_works_after_the_access_token_expired() {
     let Some(t) = test_app().await else { return };
     let email = unique_email("logout-idle");

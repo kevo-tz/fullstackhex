@@ -538,8 +538,8 @@ pub async fn logout(
 
     blacklist_access_tokens(&state, auth_user.as_ref(), cookies).await?;
 
-    // Destroy session if present (cookie auth mode)
-    if let Some(session_id) = auth_user.as_ref().and_then(|u| u.session_id.as_ref()) {
+    // Destroy the cookie's session, also when a bearer header did the login
+    if let Some(session_id) = parse_cookie_value(cookies, "session").filter(|id| !id.is_empty()) {
         // Best-effort: session might already be expired or destroyed
         if let Err(e) = state.redis.session_destroy(session_id).await {
             tracing::warn!(error = %e, "session_destroy failed");

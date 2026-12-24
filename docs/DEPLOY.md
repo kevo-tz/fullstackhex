@@ -16,8 +16,14 @@ The images are built on the server, so sync the sources too, then start the prod
 
 ```bash
 rsync -avzR --exclude target --exclude node_modules --exclude .venv --exclude "compose/nginx/certs/*.pem" \
-  compose backend frontend py-api .dockerignore .env "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
+  compose scripts backend frontend py-api .dockerignore .env "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
 ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose --env-file .env -f compose/prod.yml up -d --build --wait"
+```
+
+nginx does not start without a certificate, and the sync leaves out your development one. Before the first `up`, run the `rsync` above, then issue the certificate on the server (its DNS records must point there, and port 80 must be free):
+
+```bash
+ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && bash scripts/deploy-tls.sh --prod --domain app.example.com"
 ```
 
 Compose looks for `.env` next to the compose file, so every command names the one in the repository root with `--env-file .env`.

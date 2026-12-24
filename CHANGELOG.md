@@ -37,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Production compose stack**: the backend lacked most of its settings (auth, storage, proxy trust), the frontend health check called a missing `wget`, uploads over 1 MB were refused, assets came without security headers, and renewed certificates were never used.
 - **RustFS ignored `RUSTFS_CORS_ORIGINS` in production** (wrong variable name).
 - **A slow first start of PostgreSQL** made `make dev` give up.
+- **A second `make dev` stopped the one already running** when its port check failed.
+- **Deploy docs** did not say how the server gets its first certificate, without which nginx does not start.
 - **Notes**: too long titles count characters, not bytes, and a NUL character is answered with 422 instead of 500. Error messages from the API are shown.
 - **py-api** keeps its Redis client when Redis is down at startup, and `/metrics` covers all workers.
 - **Docs**: production commands name `--env-file .env`; secret rotation recreates containers, as `restart` keeps the old values.

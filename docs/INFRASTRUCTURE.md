@@ -682,7 +682,7 @@ Sync the stack to a remote server via SSH + rsync and run `docker compose`.
 **Deploy:**
 ```bash
 rsync -avzR --exclude target --exclude node_modules --exclude .venv --exclude "compose/nginx/certs/*.pem" \
-  compose backend frontend py-api .dockerignore .env "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
+  compose scripts backend frontend py-api .dockerignore .env "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
 ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose --env-file .env -f compose/prod.yml up -d --build --wait"
 ```
 

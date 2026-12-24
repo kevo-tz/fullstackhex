@@ -54,9 +54,10 @@ bash scripts/deploy-tls.sh --prod --domain your-domain.com
 Or manually:
 
 ```bash
-# First-time certificate issuance (requires DNS records pointing at the server)
-docker compose --env-file .env -f compose/prod.yml run --rm --no-deps --entrypoint certbot certbot \
-  certonly --webroot -w /var/www/certbot --deploy-hook /certbot-deploy-hook.sh -d <domain>
+# First-time certificate issuance, before the first `up`: nginx needs the certificate to
+# start, so port 80 is still free (requires DNS records pointing at the server)
+docker compose --env-file .env -f compose/prod.yml run --rm --no-deps -p 80:80 --entrypoint certbot certbot \
+  certonly --standalone --deploy-hook /certbot-deploy-hook.sh -d <domain>
 ```
 
 ## Troubleshooting

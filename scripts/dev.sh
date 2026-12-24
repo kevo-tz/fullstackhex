@@ -18,12 +18,6 @@ if [ "${1:-}" = "--watch" ]; then
     fi
 fi
 
-cleanup() {
-    log_info "Shutting down..."
-    "$SCRIPT_DIR/down.sh"
-}
-trap cleanup EXIT INT TERM
-
 for tool in bun uv cargo docker; do
     if ! command -v "$tool" &>/dev/null; then
         log_error "$tool not found"
@@ -57,6 +51,13 @@ if [ "$FAIL" -eq 1 ]; then
     exit 1
 fi
 log_success "Preflight passed"
+
+# Only from here on: a failed preflight must not stop the stack that is already running
+cleanup() {
+    log_info "Shutting down..."
+    "$SCRIPT_DIR/down.sh"
+}
+trap cleanup EXIT INT TERM
 
 mkdir -p "$PID_DIR"
 rm -f "$PID_DIR"/*.pid "$PYTHON_SOCK"

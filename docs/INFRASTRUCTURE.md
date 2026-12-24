@@ -686,6 +686,8 @@ rsync -avzR --exclude target --exclude node_modules --exclude .venv --exclude "c
 ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose --env-file .env -f compose/prod.yml up -d --build --wait"
 ```
 
+On a new server, issue the TLS certificate between these two commands: nginx does not start without one. See [DEPLOY.md](DEPLOY.md#manual-deploy).
+
 **Restart (pull latest images):**
 ```bash
 ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose --env-file .env -f compose/prod.yml pull --ignore-buildable && docker compose --env-file .env -f compose/prod.yml up -d"

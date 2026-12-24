@@ -20,10 +20,10 @@ rsync -avzR --exclude target --exclude node_modules --exclude .venv --exclude "c
 ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose --env-file .env -f compose/prod.yml up -d --build --wait"
 ```
 
-nginx does not start without a certificate, and the sync leaves out your development one. Before the first `up`, run the `rsync` above, then issue the certificate on the server (its DNS records must point there, and port 80 must be free):
+nginx does not start without a certificate, and the sync leaves out your development one. Before the first `up`, run the `rsync` above, then issue the certificate on the server (its DNS records must point there, and port 80 must be free). certbot asks for an email address and agreement to its terms, so `-t` gives it a terminal:
 
 ```bash
-ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && bash scripts/deploy-tls.sh --prod --domain app.example.com"
+ssh -t "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && bash scripts/deploy-tls.sh --prod --domain app.example.com"
 ```
 
 Compose looks for `.env` next to the compose file, so every command names the one in the repository root with `--env-file .env`.

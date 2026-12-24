@@ -24,6 +24,10 @@ struct S3App {
 }
 
 async fn s3_app() -> Option<S3App> {
+    s3_app_with(true).await
+}
+
+async fn s3_app_with(create_bucket: bool) -> Option<S3App> {
     let Ok(endpoint) = std::env::var("S3_TEST_ENDPOINT") else {
         eprintln!("SKIP: S3_TEST_ENDPOINT not set");
         return None;
@@ -35,7 +39,7 @@ async fn s3_app() -> Option<S3App> {
         secret_key: std::env::var("S3_TEST_SECRET_KEY").unwrap(),
         bucket: format!("test-{}", uuid::Uuid::new_v4()),
         region: "us-east-1".to_string(),
-        auto_create_bucket: true,
+        auto_create_bucket: create_bucket,
     });
     storage.ensure_bucket().await.expect("create bucket");
     let auth = auth::AuthService::new(auth::AuthConfig {
@@ -155,6 +159,23 @@ const AWKWARD_KEYS: [&str; 7] = [
     "p+q (1)'!*,;:@$.txt",
     "caf\u{e9} %41 <&>.txt",
 ];
+
+#[tokio::test]
+async fn storage_health_asks_the_storage() {
+    let Some(ready) = s3_app().await else { return };
+    let (status, body) = ready.get("/health/storage").await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+
+    // It answers, but the bucket is not there
+    let missing = s3_app_with(false).await.unwrap();
+    let (status, body) = missing.get("/health/storage").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let health: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health, serde_json::json!({ "status": "error" }));
+    let (_, body) = missing.get("/health").await;
+    let health: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["storage"]["status"], "error");
+}
 
 #[tokio::test]
 async fn any_key_round_trips() {

@@ -23,7 +23,7 @@ All keys are prefixed to avoid collisions:
 | `ratelimit` | `ratelimit:{key}` | Window + 60s | Sliding window rate limit counters. |
 | `backoff` | `backoff:{ip}:{endpoint}` | Threshold-based | Brute-force failure counters. |
 | `backoff_block` | `backoff_block:{ip}:{endpoint}` | Block length | Present while an IP is blocked. |
-| `user_revoked` | `user_revoked:{user_id}` | `JWT_REFRESH_EXPIRY` | Tokens issued before this time are refused. |
+| `user_revoked` | `user_revoked:{user_id}` | `JWT_REFRESH_EXPIRY` | Tokens of a login made before this time (Unix ms) are refused. |
 | `cache` | `cache:{key}` | Per-call | General-purpose key-value cache. |
 
 ## Session Store

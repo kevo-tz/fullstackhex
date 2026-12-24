@@ -58,3 +58,7 @@ updates:
       day: "monday"
       time: "06:40"
     open-pull-requests-limit: 5
+    # A new Python version needs the CI job and py-api/uv.lock changed with it
+    ignore:
+      - dependency-name: "python"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

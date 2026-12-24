@@ -108,17 +108,17 @@ pub async fn auth_middleware(
     };
 
     // Bearer extraction (sync, always available)
-    let bearer = extract_bearer_with_iat(&req, &auth_service);
+    let bearer = extract_bearer_with_login_time(&req, &auth_service);
 
     // Determine the auth source and resolve the user.
     // Cookie auth (including CSRF validation) is only run when we actually
     // need cookie auth — bearer-authenticated requests skip it entirely.
     let auth_user: Option<AuthUser> = match (&auth_service.config.auth_mode, bearer) {
-        (AuthMode::Bearer | AuthMode::Both, Some((user, iat))) => {
+        (AuthMode::Bearer | AuthMode::Both, Some((user, auth_ms))) => {
             // Cookie sessions carry no JTI (logout destroys the session
             // itself), so only bearer tokens need this Redis lookup.
             if let Some(redis) = &redis
-                && token_rejected(redis, &auth_service, &user, iat).await
+                && token_rejected(redis, &auth_service, &user, auth_ms).await
             {
                 return next.run(req).await;
             }
@@ -156,10 +156,10 @@ async fn token_rejected(
     redis: &cache::RedisClient,
     auth_service: &AuthService,
     user: &AuthUser,
-    iat: u64,
+    auth_ms: u64,
 ) -> bool {
     match redis
-        .access_token_revoked(&user.jti, &user.user_id, iat)
+        .access_token_revoked(&user.jti, &user.user_id, auth_ms)
         .await
     {
         Ok(revoked) => {
@@ -187,11 +187,11 @@ pub(crate) fn extract_bearer(
     req: &axum::http::Request<axum::body::Body>,
     auth_service: &AuthService,
 ) -> Option<AuthUser> {
-    extract_bearer_with_iat(req, auth_service).map(|(user, _)| user)
+    extract_bearer_with_login_time(req, auth_service).map(|(user, _)| user)
 }
 
-/// The bearer token's user, and when the token was issued (Unix seconds).
-fn extract_bearer_with_iat(
+/// The bearer token's user, and when that user signed in (Unix ms).
+fn extract_bearer_with_login_time(
     req: &axum::http::Request<axum::body::Body>,
     auth_service: &AuthService,
 ) -> Option<(AuthUser, u64)> {
@@ -205,6 +205,7 @@ fn extract_bearer_with_iat(
     let token = token_value.trim_start();
 
     let claims = auth_service.jwt.validate_token(token).ok()?;
+    let auth_ms = claims.authenticated_ms();
     let user = AuthUser {
         user_id: claims.sub,
         email: claims.email,
@@ -213,7 +214,7 @@ fn extract_bearer_with_iat(
         jti: claims.jti,
         session_id: None, // bearer auth has no session
     };
-    Some((user, claims.iat))
+    Some((user, auth_ms))
 }
 
 /// Sync preparation: parse session cookie and validate CSRF.

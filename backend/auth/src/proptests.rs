@@ -74,6 +74,7 @@ proptest! {
             iat,
             iss: "test-issuer".to_string(),
             jti: uuid::Uuid::new_v4().to_string(),
+            auth_ms: None,
         };
         let json = serde_json::to_string(&claims).unwrap();
         let deserialized: Claims = serde_json::from_str(&json).unwrap();

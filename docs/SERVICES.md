@@ -74,14 +74,17 @@ GET /health
 Response (aggregated — all sub-services checked in a single call):
 ```json
 {
-  "rust":    { "status": "ok", "service": "api", "version": "0.14.5" },
+  "rust":    { "status": "ok", "service": "api" },
   "db":      { "status": "ok" },
   "redis":   { "status": "ok" },
-  "storage": { "status": "ok", "bucket": "fullstackhex" },
-  "python":  { "status": "unavailable", "error": "socket not found", "fix": "Start the Python sidecar..." },
-  "auth":    { "status": "ok" }
+  "storage": { "status": "ok" },
+  "python":  { "status": "unavailable" },
+  "auth":    { "status": "ok" },
+  "feature_flags": { "maintenance_mode": false }
 }
 ```
+
+`storage` is `ok` when storage answers within 2 seconds, accepts the credentials and has the bucket, `error` when not, and `disabled` without storage settings. The reason of a failure is in the backend log.
 
 Individual sub-endpoints (`/health/db`, `/health/redis`, `/health/storage`, `/health/python`, `/health/auth`) return the same per-service JSON as the keys above.
 

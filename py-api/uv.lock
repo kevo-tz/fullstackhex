@@ -215,7 +215,7 @@ wheels = [
 
 [[package]]
 name = "py-api"
-version = "0.13.7"
+version = "0.14.7"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },

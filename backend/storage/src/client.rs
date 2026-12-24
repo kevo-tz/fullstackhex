@@ -968,7 +968,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1748,7 +1748,7 @@ mod tests {
     }
 
     /// Serves one download: 4 MB announced, `sent` bytes of it sent, then silence.
-    async fn serve_4mb(sent: usize) -> crate::StorageConfig {
+    pub(crate) async fn serve_4mb(sent: usize) -> crate::StorageConfig {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = test_config();

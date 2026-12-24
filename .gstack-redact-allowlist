@@ -1,4 +1,4 @@
 # Text the gstack pre-push scan takes for a credential, reviewed as harmless.
 # One exact match per line.
 # docs/SECRETS_ROTATION.md: the search pattern of a sed command, not a password
-postgres://app_user:[^@]*@|DATABASE_URL=postgres:
+postgres://app_user:\)[^@]*@|\1<new-password>@|'

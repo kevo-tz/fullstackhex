@@ -205,23 +205,35 @@ fn cookie_header(headers: &HeaderMap) -> &str {
 
 /// Sign a user in: new access token, refresh token and session, with the
 /// cookies that carry them.
+///
+/// `auth_ms` is a time (Unix ms) before the credential was looked up: the
+/// password hash, the OAuth code, or for a refresh the login it continues.
+/// A password reset or account deletion since then makes it worthless, also one
+/// that runs at the same time as this request.
+///
+/// # Errors
+///
+/// Returns `Unauthorized` if the user's tokens were revoked since `auth_ms`.
 async fn issue_tokens(
     state: &AuthState,
     user: UserInfo,
+    auth_ms: u64,
 ) -> Result<(HeaderMap, TokenResponse), ApiError> {
     let config = &state.auth.config;
-    let access_token =
-        state
-            .auth
-            .jwt
-            .create_token(&user.id, &user.email, user.name.as_deref(), &user.provider)?;
+    let access_token = state.auth.jwt.create_token_for_login(
+        &user.id,
+        &user.email,
+        user.name.as_deref(),
+        &user.provider,
+        auth_ms,
+    )?;
 
     let mut refresh_token_bytes = [0u8; 32];
     getrandom::fill(&mut refresh_token_bytes)
         .map_err(|e| ApiError::InternalError(format!("failed to generate refresh token: {e}")))?;
     let refresh_token = hex::encode(refresh_token_bytes);
-    // The issue time lets `refresh` refuse tokens from before a revocation.
-    let refresh_value = format!("{}|{}", user.id, domain::time::unix_timestamp_ms());
+    // The time of the login lets `refresh` refuse tokens from before a revocation.
+    let refresh_value = format!("{}|{auth_ms}", user.id);
 
     let session = cache::session::Session {
         user_id: user.id.clone(),
@@ -241,6 +253,15 @@ async fn issue_tokens(
             .redis
             .session_create(&session, Duration::from_secs(config.jwt_expiry)),
     )?;
+
+    // Tokens carry `auth_ms` and are refused by it, but a session does not. So
+    // look only now that it is stored: a revocation that this read misses comes
+    // later, and then destroys the session itself.
+    if revoked_since(state, &user.id, auth_ms).await? {
+        state.redis.cache_delete("refresh", &refresh_token).await?;
+        state.redis.session_destroy(&session_id).await?;
+        return Err(ApiError::Unauthorized("Invalid credentials".to_string()));
+    }
 
     let mut headers = HeaderMap::new();
     let csrf_token = super::cookies::set_auth_cookies(
@@ -266,11 +287,17 @@ async fn issue_tokens(
     ))
 }
 
-/// Split a stored refresh-token value into user ID and issue time (Unix ms).
-/// Values written before issue times were added carry none and count as oldest.
+/// Whether the user's tokens were revoked at or after `auth_ms`.
+async fn revoked_since(state: &AuthState, user_id: &str, auth_ms: u64) -> Result<bool, ApiError> {
+    let revoked_at = state.redis.user_tokens_revoked_at(user_id).await?;
+    Ok(revoked_at.is_some_and(|revoked_at| auth_ms <= revoked_at))
+}
+
+/// Split a stored refresh-token value into user ID and time of login (Unix ms).
+/// Values written before that time was added carry none and count as oldest.
 fn parse_refresh_value(value: &str) -> (&str, u64) {
     match value.split_once('|') {
-        Some((user_id, issued_at)) => (user_id, issued_at.parse().unwrap_or(0)),
+        Some((user_id, auth_ms)) => (user_id, auth_ms.parse().unwrap_or(0)),
         None => (value, 0),
     }
 }
@@ -379,6 +406,7 @@ pub async fn register(
             name: body.name,
             provider: "local".to_string(),
         },
+        domain::time::unix_timestamp_ms(),
     )
     .await?;
 
@@ -435,6 +463,9 @@ pub async fn login(
 
     email_limit?;
     ip_limit?;
+
+    // Before the password hash is read, see `issue_tokens`
+    let auth_ms = domain::time::unix_timestamp_ms();
 
     // Find user. An email no account can have needs no query (and would fail it).
     #[allow(clippy::type_complexity)]
@@ -495,6 +526,7 @@ pub async fn login(
             name,
             provider,
         },
+        auth_ms,
     )
     .await?;
 
@@ -539,7 +571,7 @@ pub async fn logout(
     blacklist_access_tokens(&state, auth_user.as_ref(), cookies).await?;
 
     // Destroy the cookie's session, also when a bearer header did the login
-    if let Some(session_id) = parse_cookie_value(cookies, "session").filter(|id| !id.is_empty()) {
+    if let Some(session_id) = parse_cookie_value(cookies, "session") {
         // Best-effort: session might already be expired or destroyed
         if let Err(e) = state.redis.session_destroy(session_id).await {
             tracing::warn!(error = %e, "session_destroy failed");
@@ -756,13 +788,8 @@ pub async fn refresh(
         .refresh_token_rotate(refresh_token_str)
         .await?
         .ok_or_else(refused)?;
-    let (user_id, issued_at) = parse_refresh_value(&stored);
-    if state
-        .redis
-        .user_tokens_revoked_at(user_id)
-        .await?
-        .is_some_and(|revoked_at| issued_at <= revoked_at)
-    {
+    let (user_id, auth_ms) = parse_refresh_value(&stored);
+    if revoked_since(&state, user_id, auth_ms).await? {
         return Err(refused());
     }
 
@@ -790,6 +817,7 @@ pub async fn refresh(
             name,
             provider,
         },
+        auth_ms,
     )
     .await?;
 
@@ -842,7 +870,6 @@ pub async fn me(auth_user: AuthUser) -> impl IntoResponse {
 pub async fn delete_account(
     State(state): State<AuthState>,
     auth_user: AuthUser,
-    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let result = sqlx::query("DELETE FROM users WHERE id = $1::uuid")
         .bind(&auth_user.user_id)
@@ -855,12 +882,7 @@ pub async fn delete_account(
 
     // The account is gone either way, so a Redis failure must not be reported
     // as a failed deletion.
-    // Issue times are whole seconds, so `revoke_all` alone would miss a token
-    // issued within the second of the deletion.
-    let revoked = revoke_all(&state, &auth_user.user_id).await;
-    let blacklisted =
-        blacklist_access_tokens(&state, Some(&auth_user), cookie_header(&headers)).await;
-    if let Err(e) = revoked.and(blacklisted) {
+    if let Err(e) = revoke_all(&state, &auth_user.user_id).await {
         tracing::error!(user_id = %auth_user.user_id, error = %e, "token revocation failed after account deletion");
     }
 
@@ -1036,6 +1058,7 @@ async fn complete_oauth(
         .ok_or_else(|| ApiError::Unauthorized("OAuth login was cancelled".to_string()))?;
 
     // Exchange code for access token
+    let auth_ms = domain::time::unix_timestamp_ms();
     let redirect_url = oauth_callback_url(state, &provider)?;
     let user_info = state
         .oauth
@@ -1080,6 +1103,7 @@ async fn complete_oauth(
             name,
             provider: provider.to_string(),
         },
+        auth_ms,
     )
     .await?;
     super::cookies::set_cookie(

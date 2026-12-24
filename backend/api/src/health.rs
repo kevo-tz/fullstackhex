@@ -42,12 +42,12 @@ pub(crate) async fn health(State(state): State<std::sync::Arc<AppState>>) -> imp
         "service": "api",
     });
 
-    let (db, redis, python) = tokio::join!(
+    let (db, redis, python, storage) = tokio::join!(
         health_db_value(&state.health),
         health_redis_value(&state.health),
         health_python_value(&state.health),
+        health_storage_value(&state),
     );
-    let storage = health_storage_value(&state);
     let auth = health_auth_value(&state);
 
     let truncate = |s: &str| -> String { s.chars().take(MAX_DETAIL_LENGTH).collect::<String>() };
@@ -246,20 +246,37 @@ pub(crate) async fn health_redis(
     (status, no_cache(), Json(value))
 }
 
-pub(crate) fn health_storage_value(state: &AppState) -> serde_json::Value {
-    match &state.storage {
-        Some(_) => json!({ "status": "ok" }),
-        None => {
-            tracing::info!("health check: storage not configured");
-            json!({ "status": "disabled" })
-        }
+pub(crate) async fn health_storage_value(state: &AppState) -> serde_json::Value {
+    let Some(storage) = &state.storage else {
+        tracing::info!("health check: storage not configured");
+        return json!({ "status": "disabled" });
+    };
+    if let Some((cached_at, cached_val)) = storage.health_cache.read().await.as_ref()
+        && health_cache_fresh(cached_at, cached_val)
+    {
+        return cached_val.clone();
     }
+    let mut cache = storage.health_cache.write().await;
+    if let Some((cached_at, cached_val)) = cache.as_ref()
+        && health_cache_fresh(cached_at, cached_val)
+    {
+        return cached_val.clone();
+    }
+    let value = match storage.check().await {
+        Ok(()) => json!({ "status": "ok" }),
+        Err(e) => {
+            tracing::warn!(error = %e, "health check: storage unhealthy");
+            json!({ "status": "error" })
+        }
+    };
+    *cache = Some((Instant::now(), value.clone()));
+    value
 }
 
 pub(crate) async fn health_storage(
     State(state): State<std::sync::Arc<AppState>>,
 ) -> impl IntoResponse {
-    let value = health_storage_value(&state);
+    let value = health_storage_value(&state).await;
     let status = if value["status"] == "ok" {
         StatusCode::OK
     } else {

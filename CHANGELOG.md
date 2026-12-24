@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - **Logout ends every credential the browser held**: the refresh token and the cookie session are revoked too. Before, a copied refresh token kept working after logout. It also works after the access token has expired, with the refresh token alone.
-- **Password reset and account deletion revoke all tokens** of the user, including refresh tokens (`user_revoked:{user_id}`).
+- **Password reset and account deletion revoke all tokens** of the user, including refresh tokens (`user_revoked:{user_id}`). A login or refresh that runs at the same moment does not survive it either: tokens carry the time of their login in milliseconds (`auth_ms`).
 - **OAuth login is bound to the browser that started it** with an `oauth_state` cookie, so an attacker cannot sign a victim into the attacker's account.
 - **`/api/metrics` is no longer public** through nginx.
 - **Error answers do not repeat Redis, database or storage error texts**: the reason is logged, the client gets only what failed.
@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Browser logins ended after 15 minutes**: pages now refresh an expired login once and repeat the request. The refresh request itself was answered with 400 (JSON content type, empty body).
 - **All storage uploads failed on RustFS** with 411 (no `Content-Length`), presigned URLs with 403, and multipart uploads could not be completed. Keys with special characters, listing and paging work too.
 - **Pub/sub subscribers received the messages of every channel** and stopped for good after a burst or a lost connection.
+- **`/health` called storage `ok` without asking it**: it now needs an answer within 2 seconds, valid credentials and the bucket.
+- **The Python sidecar image installed the newest libraries on Python 3.15**, which no test had run. It now has Python 3.14 and the versions of `uv.lock`, like CI.
 - **Maintenance mode and request metrics missed `/auth`, `/storage` and `/notes`.**
 - **`install.sh` deleted an existing folder** with the name of the new project. It also accepted every tool version, and `--dry-run` crashed.
 - **`scripts/restore.sh` did not restore Redis**: Redis overwrote the copied dump. A failing PostgreSQL restore left half a database; it is now one transaction. A damaged dump leaves the current Redis data in place. `backup.sh` and `restore.sh` were not executable.

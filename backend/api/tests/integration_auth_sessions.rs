@@ -346,6 +346,64 @@ async fn logout_works_after_the_access_token_expired() {
     delete_user(&t.pool, &email).await;
 }
 
+/// A login or refresh that is under way when the user's tokens are revoked
+/// must not end with a login.
+#[tokio::test]
+#[serial]
+async fn a_revocation_also_stops_logins_that_are_under_way() {
+    let Some(t) = test_app().await else { return };
+    let email = unique_email("revoke-race");
+    let browser = register(&t.app, &email).await;
+
+    let login = json_request(
+        "/auth/login",
+        &json!({ "email": email, "password": PASSWORD }),
+    );
+    let refresh = cookie_request(&browser, Method::POST, "/auth/refresh");
+    // The refresh first: a revocation ends the login it continues.
+    for request in [refresh, login] {
+        let uri = request.uri().clone();
+        // Both read the user from this table: hold them there.
+        let mut hold = t.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE users IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let running = tokio::spawn(t.app.clone().oneshot(request));
+        for attempt in 0.. {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'users'::regclass",
+            )
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            assert!(attempt < 200, "{uri} never read the user");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        t.redis
+            .revoke_user_tokens(&browser.user_id, Duration::from_secs(60))
+            .await
+            .unwrap();
+        t.redis.session_destroy_all_for_user(&browser.user_id).await;
+        hold.commit().await.unwrap();
+        let reply = running.await.unwrap().unwrap();
+        assert_eq!(reply.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        assert!(!reply.headers().contains_key(header::SET_COOKIE), "{uri}");
+    }
+
+    // A login made after it works at once.
+    let again = sign_in(&t.app, "/auth/login", &email, PASSWORD).await;
+    assert_eq!(me_status(&t.app, &again).await, StatusCode::OK);
+    assert_eq!(
+        bearer_me_status(&t.app, &again.access_token).await,
+        StatusCode::OK
+    );
+    delete_user(&t.pool, &email).await;
+}
+
 #[tokio::test]
 #[serial]
 async fn deleting_a_new_account_revokes_the_token_at_once() {
@@ -423,9 +481,6 @@ async fn password_reset_revokes_existing_logins() {
         .cache_set("reset", &token, &stolen.user_id, Duration::from_secs(300))
         .await
         .unwrap();
-    // Access tokens carry whole-second issue times.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-
     let reply = send(
         &t.app,
         json_request(
@@ -493,7 +548,6 @@ async fn deleting_the_account_ends_every_session() {
     let phone = register(&t.app, &email).await;
     let laptop = sign_in(&t.app, "/auth/login", &email, PASSWORD).await;
     assert_eq!(me_status(&t.app, &phone).await, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
 
     let reply = send(&t.app, cookie_request(&laptop, Method::DELETE, "/auth/me")).await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);

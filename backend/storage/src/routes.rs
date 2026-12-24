@@ -15,6 +15,7 @@ use axum::response::IntoResponse;
 use domain::error::ApiError;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 use super::client::{IDLE_TIMEOUT, UploadBody, body_stream};
 
@@ -25,6 +26,7 @@ pub struct StorageState {
     /// Without a read timeout, for the requests that watch the time themselves:
     /// object bodies ([`UploadBody`], [`body_stream`]) and assembling parts.
     streaming_client: reqwest::Client,
+    idle_timeout: Duration,
     config: super::StorageConfig,
 }
 
@@ -32,14 +34,19 @@ impl StorageState {
     /// No total timeout: a large transfer may take long, but a server that
     /// stops answering must not hold the request forever.
     pub fn new(config: super::StorageConfig) -> Self {
-        let builder =
-            || reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
+        Self::with_idle_timeout(config, IDLE_TIMEOUT)
+    }
+
+    /// With another limit than [`IDLE_TIMEOUT`] for a storage that goes silent.
+    fn with_idle_timeout(config: super::StorageConfig, idle_timeout: Duration) -> Self {
+        let builder = || reqwest::Client::builder().connect_timeout(Duration::from_secs(5));
         Self {
             client: builder()
-                .read_timeout(IDLE_TIMEOUT)
+                .read_timeout(idle_timeout)
                 .build()
                 .expect("static client configuration"),
             streaming_client: builder().build().expect("static client configuration"),
+            idle_timeout,
             config,
         }
     }
@@ -161,7 +168,7 @@ pub async fn download(
     }
 
     // The status is already sent, so a failure can only cut the download off.
-    let stream = body_stream(resp, IDLE_TIMEOUT).inspect(move |chunk| {
+    let stream = body_stream(resp, state.idle_timeout).inspect(move |chunk| {
         if let Err(e) = chunk {
             tracing::warn!(key = %key, error = %e, "download cut off");
         }
@@ -467,6 +474,34 @@ mod tests {
             user_key("user-123", "a/b/c.png"),
             "users/user-123/a/b/c.png"
         );
+    }
+
+    /// The route must not use the client with a read timeout: that one also
+    /// counts the time in which the browser reads nothing.
+    #[tokio::test]
+    async fn the_download_route_waits_for_a_slow_reader() {
+        let config = crate::client::tests::serve_4mb(4 << 20).await;
+        let state = StorageState::with_idle_timeout(config, Duration::from_millis(300));
+        let auth_user = auth::middleware::AuthUser {
+            user_id: "user-123".to_string(),
+            email: "test@example.com".to_string(),
+            name: None,
+            provider: "local".to_string(),
+            jti: "test-jti-3".to_string(),
+            session_id: None,
+        };
+        let response = download(State(state), auth_user, Path("k".to_string())).await;
+        let mut body = response
+            .unwrap()
+            .into_response()
+            .into_body()
+            .into_data_stream();
+        let mut got = body.next().await.unwrap().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        while let Some(chunk) = body.next().await {
+            got += chunk.expect("the download was cut off").len();
+        }
+        assert_eq!(got, 4 << 20);
     }
 
     #[tokio::test]

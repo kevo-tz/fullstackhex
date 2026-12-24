@@ -55,6 +55,12 @@ server {
         proxy_connect_timeout 60s;
         proxy_send_timeout 60s;
         proxy_read_timeout 60s;
+
+        # The backend waits up to 600 s for storage to assemble a multipart upload
+        location /api/storage {
+            proxy_pass http://backend/storage;
+            proxy_read_timeout 610s;
+        }
     }
 
     # Metrics are for the internal network only (see /metrics below)

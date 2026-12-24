@@ -107,6 +107,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
+      # The version of compose/Dockerfile.python
       - name: Setup Python 3.14
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v6
         with:
@@ -119,11 +120,11 @@ jobs:
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
         with:
           path: ~/.cache/uv
-          key: uv-${{ runner.os }}-${{ hashFiles('py-api/pyproject.toml') }}
+          key: uv-${{ runner.os }}-${{ hashFiles('py-api/uv.lock') }}
           restore-keys: uv-${{ runner.os }}-
 
       - name: Install dependencies
-        run: uv sync --all-extras
+        run: uv sync --locked --all-extras
 
       - name: ruff lint
         run: uv run ruff check .

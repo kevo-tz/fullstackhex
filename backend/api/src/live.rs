@@ -195,7 +195,7 @@ async fn validate_ws_connection(
     // not open a socket, the same rule the HTTP auth middleware applies.
     if let (Some(claims), Some(auth_service)) = (&token_claims, state.auth.as_ref()) {
         let blocked = match redis
-            .access_token_revoked(&claims.jti, &claims.sub, claims.iat)
+            .access_token_revoked(&claims.jti, &claims.sub, claims.authenticated_ms())
             .await
         {
             Ok(revoked) => revoked,

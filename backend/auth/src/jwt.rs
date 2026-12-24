@@ -24,6 +24,18 @@ pub struct Claims {
     pub iss: String,
     /// JWT ID (unique token ID for blacklist).
     pub jti: String,
+    /// When the user last proved who they are (Unix ms): the password check or
+    /// the OAuth callback. A refresh passes it on. Absent in older tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_ms: Option<u64>,
+}
+
+impl Claims {
+    /// The time a revocation is compared with, see
+    /// `cache::RedisClient::access_token_revoked`.
+    pub fn authenticated_ms(&self) -> u64 {
+        self.auth_ms.unwrap_or(self.iat.saturating_mul(1000))
+    }
 }
 
 /// JWT service for creating and validating tokens.
@@ -57,13 +69,26 @@ impl JwtService {
         }
     }
 
-    /// Create a new access token for a user.
+    /// Create a new access token for a user who has just signed in.
     pub fn create_token(
         &self,
         user_id: &str,
         email: &str,
         name: Option<&str>,
         provider: &str,
+    ) -> Result<String, ApiError> {
+        let now = domain::time::unix_timestamp_ms();
+        self.create_token_for_login(user_id, email, name, provider, now)
+    }
+
+    /// Create a new access token that belongs to a login made at `auth_ms`.
+    pub fn create_token_for_login(
+        &self,
+        user_id: &str,
+        email: &str,
+        name: Option<&str>,
+        provider: &str,
+        auth_ms: u64,
     ) -> Result<String, ApiError> {
         let now = domain::time::unix_timestamp_secs();
 
@@ -76,6 +101,7 @@ impl JwtService {
             iat: now,
             iss: self.issuer.clone(),
             jti: uuid::Uuid::new_v4().to_string(),
+            auth_ms: Some(auth_ms),
         };
 
         encode(&Header::default(), &claims, &self.encoding_key)
@@ -119,6 +145,19 @@ mod tests {
         assert_eq!(claims.name, Some("Test".to_string()));
         assert_eq!(claims.provider, "local");
         assert_eq!(claims.iss, "test-issuer");
+    }
+
+    #[test]
+    fn a_token_keeps_the_time_of_its_login() {
+        let svc = test_service();
+        let token = svc
+            .create_token_for_login("u1", "a@b.com", None, "local", 1_234_567)
+            .unwrap();
+        let mut claims = svc.validate_token(&token).unwrap();
+        assert_eq!(claims.authenticated_ms(), 1_234_567);
+        // A token from before the claim existed counts from the start of its second
+        claims.auth_ms = None;
+        assert_eq!(claims.authenticated_ms(), claims.iat * 1000);
     }
 
     #[test]

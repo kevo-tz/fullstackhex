@@ -27,7 +27,7 @@ docker exec -it fullstackhex_db psql -U app_user -d app_database -c '\password'
 
 # Update .env
 sed -i 's/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=<new-password>/' .env
-sed -i 's|^DATABASE_URL=postgres://app_user:[^@]*@|DATABASE_URL=postgres://app_user:<new-password>@|' .env
+sed -i 's|^\(DATABASE_URL=postgres://app_user:\)[^@]*@|\1<new-password>@|' .env
 
 # Recreate everything that uses it (in dev, `make dev` does all of this)
 docker compose --env-file .env -f compose/prod.yml up -d

@@ -1,24 +1,25 @@
 # Stage1: Builder - Install Python dependencies into a venv
-FROM python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 AS builder
+# Python 3.14 like CI: the locked pydantic-core has no build for 3.15
+FROM python:3.14-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS builder
 
 WORKDIR /app
 
 # Install uv
-RUN pip install --no-cache-dir uv
+RUN pip install --no-cache-dir uv==0.13.13
 
 # Copy pyproject.toml and lock file first (leverage Docker cache)
 COPY py-api/pyproject.toml py-api/uv.lock ./py-api/
 
-# Install dependencies in non-editable mode (caches layers independently of source)
-RUN uv venv /app/.venv && \
-    uv pip install --python /app/.venv/bin/python --no-cache -r ./py-api/pyproject.toml
+# Install the locked dependencies, the versions that CI tests (cached independently of the source)
+ENV UV_PROJECT_ENVIRONMENT=/app/.venv UV_PYTHON_DOWNLOADS=never UV_NO_CACHE=1
+RUN uv sync --project py-api --locked --no-dev --no-install-project
 
 # Copy application source and install it, so that /health knows its version
 COPY py-api/ ./py-api/
-RUN uv pip install --python /app/.venv/bin/python --no-cache --no-deps ./py-api
+RUN uv sync --project py-api --locked --no-dev --no-editable
 
 # Stage2: Runtime - Minimal image
-FROM python:3.15-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+FROM python:3.14-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 
 WORKDIR /app
 

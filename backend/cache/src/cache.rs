@@ -132,8 +132,8 @@ impl RedisClient {
         Ok(count)
     }
 
-    /// Reject every token issued to `user_id` before now (password reset,
-    /// account deletion). `ttl` must cover the longest-lived token.
+    /// Reject every token of a login that `user_id` made before now (password
+    /// reset, account deletion). `ttl` must cover the longest-lived token.
     pub async fn revoke_user_tokens(&self, user_id: &str, ttl: Duration) -> Result<(), CacheError> {
         self.cache_set("user_revoked", user_id, &unix_epoch_ms(), ttl)
             .await
@@ -144,15 +144,16 @@ impl RedisClient {
         self.cache_get("user_revoked", user_id).await
     }
 
-    /// Whether an access token was revoked: by its `jti` (logout), or because it
-    /// was issued (`iat`, Unix seconds) before the user's tokens were revoked.
+    /// Whether an access token was revoked: by its `jti` (logout), or because its
+    /// login (`auth_ms`, Unix ms) is not newer than the last revocation of the
+    /// user's tokens.
     ///
     /// One MGET, so it costs the same as looking up the `jti` alone.
     pub async fn access_token_revoked(
         &self,
         jti: &str,
         user_id: &str,
-        iat: u64,
+        auth_ms: u64,
     ) -> Result<bool, CacheError> {
         let keys = vec![
             self.make_key("blacklist", jti),
@@ -168,7 +169,7 @@ impl RedisClient {
             .get(1)
             .and_then(Option::as_deref)
             .and_then(|v| v.parse::<u64>().ok());
-        Ok(blacklisted || revoked_at_ms.is_some_and(|ms| iat < ms / 1000))
+        Ok(blacklisted || revoked_at_ms.is_some_and(|ms| auth_ms <= ms))
     }
 
     /// Atomically read and delete a refresh token.

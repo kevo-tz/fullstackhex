@@ -165,6 +165,7 @@ cd frontend
 bun update                 # Update all packages
 bun update react            # Update specific package
 bun outdated               # Check for outdated packages
+bun audit                  # Check for known vulnerabilities (CI fails on high and critical)
 ```
 
 ## Workflow File Structure

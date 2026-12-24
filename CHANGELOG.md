@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`/api/metrics` is no longer public** through nginx.
 - **Error answers do not repeat Redis, database or storage error texts**: the reason is logged, the client gets only what failed.
 - **`compose/nginx/certs/` and `certbot-data/` are ignored by Git**, so private keys cannot be committed by accident.
+- **Frontend libraries with known vulnerabilities updated** (87 advisories, 11 left, none of them critical). Astro now needs Node.js 22.23.4 or later. A new `bun-audit` job in CI fails on high and critical ones.
 - **Backups are readable for their owner only.**
 - **Multipart storage routes validate the key and upload ID**: `PUT /storage/multipart/{key}/{upload_id}/part/{n}`, `.../complete` and `DELETE /storage/multipart/{key}/{upload_id}` now apply the same path-traversal check as the other storage routes. Previously a `..` key escaped the `users/{id}/` prefix once the S3 URL was built. The upload ID is rejected if it carries `&`, `#`, `?`, `%`, whitespace or control characters, which would change the signed S3 query. `GET /storage?prefix=` validates the prefix too.
 

@@ -23,6 +23,10 @@ RUN cd frontend && bun run build
 # itself, so package.json names it: else it can end up below astro, out of reach.
 RUN cd frontend && rm -rf node_modules && bun install --frozen-lockfile --production
 
+# The runtime image below uses glibc. Bun also installs the musl binaries when
+# bun.lock does not name the C library, and Dependabot's updates leave that out.
+RUN find frontend/node_modules -type d -name '*musl*' -prune -exec rm -rf {} +
+
 # Stage2: Runtime - Run the Astro SSR Node server
 FROM node:26-slim@sha256:95a34da32a840bd9b3b09a5b773591c16923e350174b1c50e1200c75bf15eaa9
 

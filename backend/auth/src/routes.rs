@@ -791,8 +791,14 @@ pub async fn refresh(
         ApiError::Unauthorized("Invalid or expired refresh token".to_string())
     };
 
-    // First a database connection, so that a busy database (503) leaves the
-    // token for another try instead of ending the login
+    // Look the token up first, so that a made-up one costs no database
+    // connection. Then take the connection before the token is used up, so that
+    // a busy database (503) leaves it for another try.
+    state
+        .redis
+        .cache_get::<String>("refresh", refresh_token_str)
+        .await?
+        .ok_or_else(refused)?;
     let mut db = (state.db.acquire().await)
         .map_err(query_failed("no connection for a token refresh", INTERNAL))?;
 

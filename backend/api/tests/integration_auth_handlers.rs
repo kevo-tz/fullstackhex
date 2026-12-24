@@ -216,7 +216,7 @@ async fn register_duplicate_email_returns_409() {
 #[tokio::test]
 #[serial]
 async fn a_busy_database_is_answered_with_503() {
-    let Some(state) = full_state_with(1, Duration::from_millis(500)).await else {
+    let Some(state) = full_state_with(1, Duration::from_secs(3)).await else {
         assert!(
             std::env::var_os("REQUIRE_SERVICES").is_none(),
             "required test service unavailable (REQUIRE_SERVICES is set)"
@@ -234,6 +234,13 @@ async fn a_busy_database_is_answered_with_503() {
         register_once(app.clone(), &email, "BusyP@ss1234", "Busy").await,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    // A made-up refresh token is refused without a database connection
+    let refresh = Request::post("/auth/refresh")
+        .header("cookie", "refresh_token=made-up")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let reply = app.clone().oneshot(refresh).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
     drop(only_connection);
     assert_eq!(
         register_once(app, &email, "BusyP@ss1234", "Busy").await,

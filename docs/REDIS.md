@@ -19,7 +19,7 @@ All keys are prefixed to avoid collisions:
 |-----------|---------|-----|---------|
 | `session` | `session:{id}` | Configurable | User session data. |
 | `refresh` | `refresh:{token}` | `JWT_REFRESH_EXPIRY` | Refresh token → user ID and time of issue. |
-| `blacklist` | `blacklist:{jti}` | `JWT_EXPIRY` | Blacklisted JWT IDs after logout. |
+| `blacklist` | `blacklist:{jti}` | `JWT_EXPIRY` + 120 s | Blacklisted JWT IDs after logout or account deletion. |
 | `ratelimit` | `ratelimit:{key}` | Window + 60s | Sliding window rate limit counters. |
 | `backoff` | `backoff:{ip}:{endpoint}` | Threshold-based | Brute-force failure counters. |
 | `backoff_block` | `backoff_block:{ip}:{endpoint}` | Block length | Present while an IP is blocked. |

@@ -39,7 +39,7 @@ async fn s3_app() -> Option<S3App> {
     });
     storage.ensure_bucket().await.expect("create bucket");
     let auth = auth::AuthService::new(auth::AuthConfig {
-        jwt_secret: "test-storage-secret".to_string(),
+        jwt_secret: "test-storage-secret".to_string(), // pragma: allowlist secret
         jwt_issuer: "test-issuer".to_string(),
         jwt_expiry: 900,
         refresh_expiry: 7200,

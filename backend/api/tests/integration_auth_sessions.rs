@@ -51,7 +51,7 @@ async fn connect() -> Option<TestApp> {
             .ok()?,
     );
     let auth = Arc::new(auth::AuthService::new(auth::AuthConfig {
-        jwt_secret: "test-auth-sessions-secret".to_string(),
+        jwt_secret: "test-auth-sessions-secret".to_string(), // pragma: allowlist secret
         jwt_issuer: "test-issuer".to_string(),
         jwt_expiry: 900,
         refresh_expiry: 7200,
@@ -430,7 +430,7 @@ async fn password_reset_revokes_existing_logins() {
         &t.app,
         json_request(
             "/auth/reset-password",
-            &json!({ "token": token, "password": "BrandNewP@ss2" }),
+            &json!({ "token": token, "password": "BrandNewP@ss2" }), // pragma: allowlist secret
         ),
     )
     .await;

@@ -278,14 +278,15 @@ jobs:
             echo "No session cookie received"
             exit 1
           fi
-          # Validate WS upgrade with the session cookie
-          status=$(curl -s -o /dev/null -w '%{http_code}' \
+          # Validate WS upgrade with the session cookie. An upgraded connection stays open, so
+          # curl ends by its time limit (exit 28); only the status decides
+          status=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
             -b "$cookie_jar" \
             -H "Upgrade: websocket" \
             -H "Connection: Upgrade" \
             -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
             -H "Sec-WebSocket-Version: 13" \
-            "http://localhost:8001/live")
+            "http://localhost:8001/live" || true)
           if [ "$status" = "101" ]; then
             echo "✓ WebSocket upgrade successful (101)"
           else

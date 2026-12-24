@@ -24,8 +24,10 @@ services:
       - "--config.file=/etc/prometheus/prometheus.yml"
       - "--storage.tsdb.path=/prometheus"
       - "--storage.tsdb.retention.time=15d"
+    # In dev the backend runs on the host. With compose/prod.yml it is a
+    # container: set BACKEND_HOST_ALIAS=unused so "backend" resolves to that.
     extra_hosts:
-      - "backend:host-gateway"
+      - "${BACKEND_HOST_ALIAS:-backend}:host-gateway"
     deploy:
       resources:
         limits:

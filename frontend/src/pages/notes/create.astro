@@ -32,6 +32,9 @@ export const prerender = true;
 </Layout>
 
 <script>
+  import { errorMessage } from "../../lib/api-error";
+  import { getCsrfToken } from "../../lib/csrf";
+
   const form = document.getElementById("note-form") as HTMLFormElement;
   const titleInput = document.getElementById("title") as HTMLInputElement;
   const titleError = document.getElementById("title-error") as HTMLElement;
@@ -61,7 +64,7 @@ export const prerender = true;
     submitBtn.textContent = "Creating…";
 
     try {
-      const csrf = (await import("../../lib/csrf")).getCsrfToken();
+      const csrf = getCsrfToken();
       const res = await fetch("/api/notes", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...(csrf ? { "X-CSRF-Token": csrf } : {}) },
@@ -71,8 +74,7 @@ export const prerender = true;
       if (res.ok) {
         window.location.href = "/notes";
       } else {
-        const data = await res.json().catch(() => ({}));
-        formError.textContent = (data as { error?: string }).error || "Failed to create note";
+        formError.textContent = await errorMessage(res, "Failed to create note");
         formError.classList.remove("hidden");
       }
     } catch {

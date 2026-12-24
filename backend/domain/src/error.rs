@@ -21,6 +21,8 @@ pub enum ApiError {
     NotFound(String),
     #[error("validation error: {0}")]
     ValidationError(String),
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
     #[error("rate limited: {0}")]
     RateLimited(String),
     #[error("conflict: {0}")]
@@ -97,6 +99,21 @@ impl From<db::DbError> for ApiError {
     }
 }
 
+/// The part of a server-side error that clients may see.
+///
+/// Such messages have the form `what failed: why`. The reason may quote a query,
+/// an internal address or another server's answer, so it only goes to the log.
+#[cfg(feature = "api")]
+fn public_message(message: &str) -> String {
+    match message.split_once(": ") {
+        Some((what_failed, _)) => {
+            tracing::warn!(error = message, "request failed");
+            what_failed.to_string()
+        }
+        None => message.to_string(),
+    }
+}
+
 #[cfg(feature = "api")]
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -109,6 +126,11 @@ impl IntoResponse for ApiError {
                 "VALIDATION_ERROR",
                 msg.clone(),
             ),
+            ApiError::PayloadTooLarge(msg) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "PAYLOAD_TOO_LARGE",
+                msg.clone(),
+            ),
             ApiError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg.clone()),
             ApiError::RateLimited(msg) => {
                 (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", msg.clone())
@@ -116,12 +138,12 @@ impl IntoResponse for ApiError {
             ApiError::InternalError(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_ERROR",
-                msg.clone(),
+                public_message(msg),
             ),
             ApiError::ServiceUnavailable(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "SERVICE_UNAVAILABLE",
-                msg.clone(),
+                public_message(msg),
             ),
         };
 
@@ -184,6 +206,19 @@ mod tests {
         let err = ApiError::Forbidden("denied".to_string());
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn server_errors_do_not_reveal_the_reason() {
+        for err in [
+            ApiError::InternalError("Upload failed: <Error>secret</Error>".into()),
+            ApiError::ServiceUnavailable("Upload failed: tcp 10.0.0.7: refused".into()),
+        ] {
+            let resp = err.into_response();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["error"]["message"], "Upload failed");
+        }
     }
 
     #[tokio::test]

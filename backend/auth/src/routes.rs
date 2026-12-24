@@ -9,9 +9,10 @@ use super::middleware::AuthUser;
 use super::password;
 use axum::Extension;
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use domain::error::ApiError;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -56,21 +57,35 @@ fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-/// Extract the client IP from proxy-added headers, first non-empty entry wins.
+/// The client IP according to proxy-added headers.
+///
+/// Each proxy appends the address it saw, so only the right end of
+/// `X-Forwarded-For` can be trusted; everything further left is whatever the
+/// client chose to send. Reading from the right, the first address that is not
+/// one of our own proxies is the client.
 fn forwarded_ip(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
+    let forwarded: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .collect();
+    let mut leftmost_private = None;
+    for entry in forwarded.iter().rev() {
+        let Ok(ip) = entry.parse::<std::net::IpAddr>() else {
+            break; // not written by a proxy
+        };
+        if !is_proxy_peer(&ip) {
+            return Some(ip.to_string());
+        }
+        leftmost_private = Some(ip.to_string());
+    }
+    // All private: a client on the local network.
+    leftmost_private.or_else(|| {
+        let real_ip = headers.get("x-real-ip")?.to_str().ok()?.trim();
+        Some(real_ip.parse::<std::net::IpAddr>().ok()?.to_string())
+    })
 }
 
 /// True when the address belongs to a reverse proxy (loopback, private, or
@@ -141,22 +156,153 @@ pub struct UserInfo {
     pub provider: String,
 }
 
-/// Validate registration request fields.
-pub(crate) fn validate_registration(body: &RegisterRequest) -> Result<(), ApiError> {
-    if body.email.is_empty() || !body.email.contains('@') {
+/// Whether PostgreSQL can hold `value` in a `VARCHAR(255)`: text columns count
+/// characters and reject NUL.
+fn fits_varchar_255(value: &str) -> bool {
+    value.chars().count() <= 255 && !value.contains('\0')
+}
+
+fn validate_email(email: &str) -> Result<(), ApiError> {
+    if !email.contains('@') || !fits_varchar_255(email) {
         return Err(ApiError::ValidationError("Invalid email".to_string()));
     }
-    if body.password.len() < 8 {
+    Ok(())
+}
+
+fn validate_password(password: &str) -> Result<(), ApiError> {
+    if password.len() < 8 {
         return Err(ApiError::ValidationError(
             "Password must be at least 8 characters".to_string(),
         ));
     }
-    if body.password.len() > 1024 {
+    if password.len() > 1024 {
         return Err(ApiError::ValidationError(
             "Password must be at most 1024 characters".to_string(),
         ));
     }
     Ok(())
+}
+
+/// Validate registration request fields.
+pub(crate) fn validate_registration(body: &RegisterRequest) -> Result<(), ApiError> {
+    validate_email(&body.email)?;
+    validate_password(&body.password)?;
+    if !body.name.as_deref().is_none_or(fits_varchar_255) {
+        return Err(ApiError::ValidationError(
+            "Name must be at most 255 characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The `Cookie` header, or an empty string.
+fn cookie_header(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
+/// Sign a user in: new access token, refresh token and session, with the
+/// cookies that carry them.
+async fn issue_tokens(
+    state: &AuthState,
+    user: UserInfo,
+) -> Result<(HeaderMap, TokenResponse), ApiError> {
+    let config = &state.auth.config;
+    let access_token =
+        state
+            .auth
+            .jwt
+            .create_token(&user.id, &user.email, user.name.as_deref(), &user.provider)?;
+
+    let mut refresh_token_bytes = [0u8; 32];
+    getrandom::fill(&mut refresh_token_bytes)
+        .map_err(|e| ApiError::InternalError(format!("failed to generate refresh token: {e}")))?;
+    let refresh_token = hex::encode(refresh_token_bytes);
+    // The issue time lets `refresh` refuse tokens from before a revocation.
+    let refresh_value = format!("{}|{}", user.id, domain::time::unix_timestamp_ms());
+
+    let session = cache::session::Session {
+        user_id: user.id.clone(),
+        email: user.email.clone(),
+        name: user.name.clone(),
+        provider: user.provider.clone(),
+        created_at: domain::time::unix_timestamp_secs(),
+    };
+    let ((), session_id) = tokio::try_join!(
+        state.redis.cache_set(
+            "refresh",
+            &refresh_token,
+            &refresh_value,
+            Duration::from_secs(config.refresh_expiry),
+        ),
+        state
+            .redis
+            .session_create(&session, Duration::from_secs(config.jwt_expiry)),
+    )?;
+
+    let mut headers = HeaderMap::new();
+    let csrf_token = super::cookies::set_auth_cookies(
+        &mut headers,
+        &access_token,
+        &refresh_token,
+        &session_id,
+        config.jwt_expiry,
+        config.refresh_expiry,
+        config.cookie_secure,
+    )?;
+
+    Ok((
+        headers,
+        TokenResponse {
+            access_token,
+            refresh_token,
+            token_type: "Bearer".to_string(),
+            expires_in: config.jwt_expiry,
+            csrf_token,
+            user,
+        },
+    ))
+}
+
+/// Split a stored refresh-token value into user ID and issue time (Unix ms).
+/// Values written before issue times were added carry none and count as oldest.
+fn parse_refresh_value(value: &str) -> (&str, u64) {
+    match value.split_once('|') {
+        Some((user_id, issued_at)) => (user_id, issued_at.parse().unwrap_or(0)),
+        None => (value, 0),
+    }
+}
+
+/// Refuse the access tokens of this request from now on: the bearer token and
+/// the one in the `access_token` cookie.
+async fn blacklist_access_tokens(
+    state: &AuthState,
+    auth_user: Option<&AuthUser>,
+    cookies: &str,
+) -> Result<(), ApiError> {
+    let cookie_jti = super::cookies::parse_cookie_value(cookies, "access_token")
+        .and_then(|t| state.auth.jwt.validate_token(t).ok())
+        .map(|claims| claims.jti);
+    let ttl = Duration::from_secs(state.auth.config.jwt_expiry);
+    for jti in [auth_user.map(|u| &u.jti), cookie_jti.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter(|jti| !jti.is_empty())
+    {
+        state.redis.cache_set("blacklist", jti, &true, ttl).await?;
+    }
+    Ok(())
+}
+
+/// Invalidate every token and session the user has.
+async fn revoke_all(state: &AuthState, user_id: &str) -> Result<(), ApiError> {
+    let config = &state.auth.config;
+    let ttl = Duration::from_secs(config.refresh_expiry.max(config.jwt_expiry));
+    let revoked = state.redis.revoke_user_tokens(user_id, ttl).await;
+    state.redis.session_destroy_all_for_user(user_id).await;
+    Ok(revoked?)
 }
 
 /// POST /auth/register — create user with email/password, return JWT.
@@ -225,78 +371,16 @@ pub async fn register(
             ApiError::InternalError("Internal server error".to_string())
         })?;
 
-    // Create JWT
-    let access_token =
-        state
-            .auth
-            .jwt
-            .create_token(&user_id, &body.email, body.name.as_deref(), "local")?;
-
-    // Create refresh token in Redis
-    let mut refresh_token_bytes = [0u8; 32];
-    getrandom::fill(&mut refresh_token_bytes)
-        .map_err(|e| ApiError::InternalError(format!("failed to generate refresh token: {e}")))?;
-    let refresh_token = hex::encode(refresh_token_bytes);
-    state
-        .redis
-        .cache_set(
-            "refresh",
-            &refresh_token,
-            &user_id,
-            std::time::Duration::from_secs(state.auth.config.refresh_expiry),
-        )
-        .await?;
-
-    let jwt_expiry = state.auth.config.jwt_expiry;
-    let refresh_expiry = state.auth.config.refresh_expiry;
-    let mut headers = HeaderMap::new();
-    let csrf_token = super::cookies::set_auth_cookies(
-        &mut headers,
-        &access_token,
-        &refresh_token,
-        None,
-        jwt_expiry,
-        refresh_expiry,
-        state.auth.config.cookie_secure,
-    )?;
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| ApiError::InternalError("Time went backwards".to_string()))?
-        .as_secs();
-    let session = cache::session::Session {
-        user_id: user_id.clone(),
-        email: body.email.clone(),
-        name: body.name.clone(),
-        provider: "local".to_string(),
-        created_at: now,
-    };
-    let session_id = state
-        .redis
-        .session_create(&session, std::time::Duration::from_secs(jwt_expiry))
-        .await?;
-    super::cookies::set_cookie(
-        &mut headers,
-        "session",
-        &session_id,
-        jwt_expiry,
-        true,
-        state.auth.config.cookie_secure,
-    )?;
-
-    let response = TokenResponse {
-        access_token,
-        refresh_token,
-        token_type: "Bearer".to_string(),
-        expires_in: state.auth.config.jwt_expiry,
-        csrf_token: csrf_token.clone(),
-        user: UserInfo {
-            id: user_id.clone(),
+    let (headers, response) = issue_tokens(
+        &state,
+        UserInfo {
+            id: user_id,
             email: body.email,
             name: body.name,
             provider: "local".to_string(),
         },
-    };
+    )
+    .await?;
 
     Ok((StatusCode::CREATED, headers, Json(response)))
 }
@@ -352,18 +436,23 @@ pub async fn login(
     email_limit?;
     ip_limit?;
 
-    // Find user
+    // Find user. An email no account can have needs no query (and would fail it).
     #[allow(clippy::type_complexity)]
-    let user: Option<(String, String, Option<String>, String, Option<String>)> = sqlx::query_as(
-        "SELECT id::text, email, name, provider, password_hash FROM users WHERE email = $1",
-    )
-    .bind(&body.email)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "database query failed");
-        ApiError::InternalError("Internal server error".to_string())
-    })?;
+    let user: Option<(String, String, Option<String>, String, Option<String>)> =
+        if validate_email(&body.email).is_ok() {
+            sqlx::query_as(
+                "SELECT id::text, email, name, provider, password_hash FROM users WHERE email = $1",
+            )
+            .bind(&body.email)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, "database query failed");
+                ApiError::InternalError("Internal server error".to_string())
+            })?
+        } else {
+            None
+        };
 
     let (user_id, email, name, provider, password_hash) = match user {
         Some(u) => u,
@@ -398,138 +487,74 @@ pub async fn login(
         return Err(ApiError::Unauthorized("Invalid credentials".to_string()));
     }
 
-    // Create JWT
-    let access_token = state
-        .auth
-        .jwt
-        .create_token(&user_id, &email, name.as_deref(), &provider)?;
-
-    // Create refresh token in Redis
-    let mut refresh_token_bytes = [0u8; 32];
-    getrandom::fill(&mut refresh_token_bytes)
-        .map_err(|e| ApiError::InternalError(format!("failed to generate refresh token: {e}")))?;
-    let refresh_token = hex::encode(refresh_token_bytes);
-    state
-        .redis
-        .cache_set(
-            "refresh",
-            &refresh_token,
-            &user_id,
-            std::time::Duration::from_secs(state.auth.config.refresh_expiry),
-        )
-        .await?;
-
-    let jwt_expiry = state.auth.config.jwt_expiry;
-    let refresh_expiry = state.auth.config.refresh_expiry;
-
-    let mut headers = HeaderMap::new();
-    let csrf_token = super::cookies::set_auth_cookies(
-        &mut headers,
-        &access_token,
-        &refresh_token,
-        None,
-        jwt_expiry,
-        refresh_expiry,
-        state.auth.config.cookie_secure,
-    )?;
-
-    let response = TokenResponse {
-        access_token: access_token.clone(),
-        refresh_token,
-        token_type: "Bearer".to_string(),
-        expires_in: jwt_expiry,
-        csrf_token: csrf_token.clone(),
-        user: UserInfo {
+    let (headers, response) = issue_tokens(
+        &state,
+        UserInfo {
             id: user_id,
             email,
             name,
             provider,
         },
-    };
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| ApiError::InternalError("Time went backwards".to_string()))?
-        .as_secs();
-    let session = cache::session::Session {
-        user_id: response.user.id.clone(),
-        email: response.user.email.clone(),
-        name: response.user.name.clone(),
-        provider: response.user.provider.clone(),
-        created_at: now,
-    };
-    let session_id = state
-        .redis
-        .session_create(&session, std::time::Duration::from_secs(jwt_expiry))
-        .await?;
-    super::cookies::set_cookie(
-        &mut headers,
-        "session",
-        &session_id,
-        jwt_expiry,
-        true,
-        state.auth.config.cookie_secure,
-    )?;
+    )
+    .await?;
 
     Ok((headers, Json(response)))
 }
 
-/// POST /auth/logout — destroy session, blacklist token, delete refresh token.
+/// POST /auth/logout — destroy session, blacklist tokens, delete refresh token.
+///
+/// Covers what the client names (bearer token, `refresh_token` in the body) and
+/// what the browser holds in cookies. A refresh token is enough: the access
+/// token has usually expired when somebody returns to an idle page to log out.
 ///
 /// # Errors
 ///
-/// Returns `InternalError` if Redis operations fail.
+/// Returns `Unauthorized` without a valid login and without a refresh token,
+/// and `InternalError` if Redis operations fail.
 pub async fn logout(
     State(state): State<AuthState>,
-    auth_user: AuthUser,
-    body: Option<Json<RefreshRequest>>,
+    auth_user: Option<Extension<AuthUser>>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Delete the refresh token from Redis so it cannot be reused
-    if let Some(refresh_token) = body
-        .as_ref()
-        .map(|b| b.refresh_token.clone())
-        .filter(|t| !t.is_empty())
-    {
-        state.redis.cache_delete("refresh", &refresh_token).await?;
+    use super::cookies::parse_cookie_value;
+    let cookies = cookie_header(&headers);
+    let auth_user = auth_user.map(|Extension(user)| user);
+
+    let named = refresh_token_in(&body)?;
+    let held = parse_cookie_value(cookies, "refresh_token").filter(|token| !token.is_empty());
+    // The cookies are SameSite=Lax, so another site's POST has neither: it must
+    // not be able to clear them.
+    if auth_user.is_none() && named.is_none() && held.is_none() {
+        return Err(ApiError::Unauthorized(
+            "Authentication required".to_string(),
+        ));
     }
 
-    // Blacklist the access token JTI so it cannot be reused
-    let blacklist_ttl = std::time::Duration::from_secs(state.auth.config.jwt_expiry);
-    state
-        .redis
-        .cache_set("blacklist", &auth_user.jti, &true, blacklist_ttl)
-        .await?;
+    // Delete the refresh tokens from Redis so they cannot be reused
+    for token in [named.as_deref(), held].into_iter().flatten() {
+        state.redis.cache_delete("refresh", token).await?;
+    }
+
+    blacklist_access_tokens(&state, auth_user.as_ref(), cookies).await?;
 
     // Destroy session if present (cookie auth mode)
-    if let Some(ref session_id) = auth_user.session_id {
+    if let Some(session_id) = auth_user.as_ref().and_then(|u| u.session_id.as_ref()) {
         // Best-effort: session might already be expired or destroyed
         if let Err(e) = state.redis.session_destroy(session_id).await {
-            tracing::warn!(session = %session_id, error = %e, "session_destroy failed");
+            tracing::warn!(error = %e, "session_destroy failed");
         }
     }
 
-    tracing::info!(user_id = %auth_user.user_id, jti = %auth_user.jti, "user logged out");
+    match &auth_user {
+        Some(user) => {
+            tracing::info!(user_id = %user.user_id, jti = %user.jti, "user logged out");
+        }
+        None => tracing::info!("logged out with a refresh token only"),
+    }
 
     let mut headers = HeaderMap::new();
-    let mut clear = |name: &str, http_only: bool| -> Result<(), ApiError> {
-        let cookie = if http_only {
-            format!("{name}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax")
-        } else {
-            format!("{name}=; Path=/; Max-Age=0; SameSite=Lax")
-        };
-        headers.append(
-            header::SET_COOKIE,
-            cookie
-                .parse()
-                .map_err(|_| ApiError::InternalError("failed to parse Set-Cookie header".into()))?,
-        );
-        Ok(())
-    };
-    clear("session", true)?;
-    clear("access_token", true)?;
-    clear("refresh_token", true)?;
-    clear("csrf_token", false)?;
-
+    super::cookies::clear_auth_cookies(&mut headers, state.auth.config.cookie_secure)?;
     Ok((StatusCode::NO_CONTENT, headers))
 }
 
@@ -538,6 +563,19 @@ pub async fn logout(
 pub struct RefreshRequest {
     #[serde(default)]
     pub refresh_token: String,
+}
+
+/// The refresh token named in an optional JSON body.
+///
+/// Browsers hold the token in a cookie and send an empty body, some with a JSON
+/// content type; `Option<Json<_>>` answers that with 400.
+fn refresh_token_in(body: &[u8]) -> Result<Option<String>, ApiError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let request: RefreshRequest = serde_json::from_slice(body)
+        .map_err(|e| ApiError::ValidationError(format!("Invalid JSON body: {e}")))?;
+    Ok(Some(request.refresh_token).filter(|token| !token.is_empty()))
 }
 
 /// Forgot-password request body.
@@ -576,10 +614,7 @@ pub async fn forgot_password(
     )
     .await?;
 
-    // Basic email validation
-    if body.email.is_empty() || !body.email.contains('@') {
-        return Err(ApiError::ValidationError("Invalid email".to_string()));
-    }
+    validate_email(&body.email)?;
 
     // Look up user by email
     let user: Option<(String,)> = sqlx::query_as("SELECT id::text FROM users WHERE email = $1")
@@ -628,22 +663,13 @@ pub async fn forgot_password(
 
 /// POST /auth/reset-password — reset password using a reset token.
 ///
-/// Validates the token, updates the password hash, and deletes the token.
+/// Validates and consumes the token, updates the password hash, and revokes
+/// every session, access token and refresh token issued before the reset.
 pub async fn reset_password(
     State(state): State<AuthState>,
     Json(body): Json<ResetPasswordRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Validate password
-    if body.password.len() < 8 {
-        return Err(ApiError::ValidationError(
-            "Password must be at least 8 characters".to_string(),
-        ));
-    }
-    if body.password.len() > 1024 {
-        return Err(ApiError::ValidationError(
-            "Password must be at most 1024 characters".to_string(),
-        ));
-    }
+    validate_password(&body.password)?;
 
     if body.token.is_empty() {
         return Err(ApiError::ValidationError(
@@ -651,17 +677,26 @@ pub async fn reset_password(
         ));
     }
 
-    // Look up token in Redis
-    let user_id: Option<String> = state.redis.cache_get("reset", &body.token).await?;
-
-    let user_id = user_id
-        .ok_or_else(|| ApiError::Unauthorized("Invalid or expired reset token".to_string()))?;
+    // Look the token up first, so that a made-up one costs no Argon2 run
+    let invalid = || ApiError::Unauthorized("Invalid or expired reset token".to_string());
+    state
+        .redis
+        .cache_get::<String>("reset", &body.token)
+        .await?
+        .ok_or_else(invalid)?;
 
     // Hash the new password (Argon2 is CPU-bound — run off the async runtime)
     let password = body.password.clone();
     let password_hash = tokio::task::spawn_blocking(move || password::hash_password(&password))
         .await
         .map_err(|e| ApiError::InternalError(format!("Password hashing task failed: {e}")))??;
+
+    // Consume the token: of several requests racing with it, only one gets here
+    let user_id: String = state
+        .redis
+        .cache_get_delete("reset", &body.token)
+        .await?
+        .ok_or_else(invalid)?;
 
     // Update password in DB (only local provider users — OAuth users don't have password_hash)
     let result = sqlx::query(
@@ -676,17 +711,14 @@ pub async fn reset_password(
         ApiError::InternalError("Internal server error".to_string())
     })?;
 
-    // Delete the token regardless
-    state.redis.cache_delete("reset", &body.token).await?;
-
     if result.rows_affected() == 0 {
         return Err(ApiError::Unauthorized(
             "Cannot reset password for OAuth-linked accounts".to_string(),
         ));
     }
 
-    // Invalidate all existing sessions for this user
-    state.redis.session_destroy_all_for_user(&user_id).await;
+    // Whoever was signed in before the reset must sign in again
+    revoke_all(&state, &user_id).await?;
 
     tracing::info!(user_id = %user_id, "password reset completed");
 
@@ -704,40 +736,40 @@ pub async fn reset_password(
 pub async fn refresh(
     State(state): State<AuthState>,
     headers: HeaderMap,
-    body: Option<Json<RefreshRequest>>,
+    body: Bytes,
 ) -> Result<(HeaderMap, Json<TokenResponse>), ApiError> {
     // Read refresh token from JSON body first, fall back to cookie
-    let refresh_token_str = body
-        .as_ref()
-        .map(|b| b.refresh_token.clone())
-        .filter(|t| !t.is_empty())
-        .or_else(|| {
-            headers
-                .get("cookie")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|cookies| {
-                    cookies.split(';').find_map(|c| {
-                        let c = c.trim();
-                        c.strip_prefix("refresh_token=").map(|s| s.to_string())
-                    })
-                })
-        })
+    let named = refresh_token_in(&body)?;
+    let refresh_token_str = named
+        .as_deref()
+        .or_else(|| super::cookies::parse_cookie_value(cookie_header(&headers), "refresh_token"))
         .ok_or_else(|| ApiError::Unauthorized("Invalid or expired refresh token".to_string()))?;
 
+    let refused = || {
+        metrics::counter!("token_refresh_total", "status" => "failure").increment(1);
+        ApiError::Unauthorized("Invalid or expired refresh token".to_string())
+    };
+
     // Atomically read and delete the refresh token (prevents token family leak)
-    let user_id = state
+    let stored = state
         .redis
-        .refresh_token_rotate(&refresh_token_str)
+        .refresh_token_rotate(refresh_token_str)
         .await?
-        .ok_or_else(|| {
-            metrics::counter!("token_refresh_total", "status" => "failure").increment(1);
-            ApiError::Unauthorized("Invalid or expired refresh token".to_string())
-        })?;
+        .ok_or_else(refused)?;
+    let (user_id, issued_at) = parse_refresh_value(&stored);
+    if state
+        .redis
+        .user_tokens_revoked_at(user_id)
+        .await?
+        .is_some_and(|revoked_at| issued_at <= revoked_at)
+    {
+        return Err(refused());
+    }
 
     // Get user info
     let user: Option<(String, String, Option<String>, String)> =
         sqlx::query_as("SELECT id::text, email, name, provider FROM users WHERE id = $1::uuid")
-            .bind(&user_id)
+            .bind(user_id)
             .fetch_optional(&state.db)
             .await
             .map_err(|e| {
@@ -748,57 +780,22 @@ pub async fn refresh(
     let (user_id, email, name, provider) =
         user.ok_or_else(|| ApiError::Unauthorized("Invalid credentials".to_string()))?;
 
-    // Create new access token
-    let access_token = state
-        .auth
-        .jwt
-        .create_token(&user_id, &email, name.as_deref(), &provider)
-        .map_err(|_| ApiError::InternalError("Failed to create token".to_string()))?;
-
-    // Create new refresh token
-    let mut refresh_token_bytes = [0u8; 32];
-    getrandom::fill(&mut refresh_token_bytes)
-        .map_err(|e| ApiError::InternalError(format!("failed to generate refresh token: {e}")))?;
-    let new_refresh_token = hex::encode(refresh_token_bytes);
-    state
-        .redis
-        .cache_set(
-            "refresh",
-            &new_refresh_token,
-            &user_id,
-            std::time::Duration::from_secs(state.auth.config.refresh_expiry),
-        )
-        .await?;
+    // A new session too: the browser's cookie auth runs on the session cookie,
+    // which expires together with the access token.
+    let (resp_headers, response) = issue_tokens(
+        &state,
+        UserInfo {
+            id: user_id,
+            email,
+            name,
+            provider,
+        },
+    )
+    .await?;
 
     metrics::counter!("token_refresh_total", "status" => "success").increment(1);
 
-    let mut resp_headers = HeaderMap::new();
-    let csrf_token = super::cookies::set_auth_cookies(
-        &mut resp_headers,
-        &access_token,
-        &new_refresh_token,
-        None,
-        state.auth.config.jwt_expiry,
-        state.auth.config.refresh_expiry,
-        state.auth.config.cookie_secure,
-    )?;
-
-    Ok((
-        resp_headers,
-        Json(TokenResponse {
-            access_token,
-            refresh_token: new_refresh_token,
-            token_type: "Bearer".to_string(),
-            expires_in: state.auth.config.jwt_expiry,
-            csrf_token,
-            user: UserInfo {
-                id: user_id,
-                email,
-                name,
-                provider,
-            },
-        }),
-    ))
+    Ok((resp_headers, Json(response)))
 }
 
 /// List configured OAuth providers from the auth config.
@@ -834,43 +831,19 @@ pub async fn me(auth_user: AuthUser) -> impl IntoResponse {
 
 /// DELETE /auth/me — delete the authenticated user's account.
 ///
-/// Removes the user from the database, blacklists their tokens, and destroys
-/// all sessions. Returns 204 on success. Idempotent — subsequent calls with
-/// expired tokens return 401.
+/// Removes the user from the database (their notes go with them: `ON DELETE
+/// CASCADE`), then revokes every token and session they had, on all devices.
+/// Returns 204 on success. Subsequent calls with the old tokens return 401.
 ///
 /// # Errors
 ///
 /// Returns `Unauthorized` if auth token is missing, invalid, or expired.
-/// Returns `InternalError` on database failure.
+/// Returns `InternalError` on database failure; nothing has changed then.
 pub async fn delete_account(
     State(state): State<AuthState>,
     auth_user: AuthUser,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Blacklist the current JWT so it cannot be reused
-    let blacklist_ttl = std::time::Duration::from_secs(state.auth.config.jwt_expiry);
-    state
-        .redis
-        .cache_set("blacklist", &auth_user.jti, &true, blacklist_ttl)
-        .await?;
-
-    // Destroy session if present
-    if let Some(ref session_id) = auth_user.session_id
-        && let Err(e) = state.redis.session_destroy(session_id).await
-    {
-        tracing::warn!(session = %session_id, error = %e, "session_destroy failed");
-    }
-
-    // Delete the user's notes first (foreign key constraint)
-    let _ = sqlx::query("DELETE FROM notes WHERE user_id = $1::uuid")
-        .bind(&auth_user.user_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "delete notes failed during account deletion");
-            ApiError::InternalError("Failed to delete account data".to_string())
-        })?;
-
-    // Delete the user
     let result = sqlx::query("DELETE FROM users WHERE id = $1::uuid")
         .bind(&auth_user.user_id)
         .execute(&state.db)
@@ -880,18 +853,51 @@ pub async fn delete_account(
             ApiError::InternalError("Failed to delete account".to_string())
         })?;
 
+    // The account is gone either way, so a Redis failure must not be reported
+    // as a failed deletion.
+    // Issue times are whole seconds, so `revoke_all` alone would miss a token
+    // issued within the second of the deletion.
+    let revoked = revoke_all(&state, &auth_user.user_id).await;
+    let blacklisted =
+        blacklist_access_tokens(&state, Some(&auth_user), cookie_header(&headers)).await;
+    if let Err(e) = revoked.and(blacklisted) {
+        tracing::error!(user_id = %auth_user.user_id, error = %e, "token revocation failed after account deletion");
+    }
+
     if result.rows_affected() == 0 {
         return Err(ApiError::NotFound("User not found".to_string()));
     }
 
     tracing::info!(user_id = %auth_user.user_id, "account deleted");
-    Ok(StatusCode::NO_CONTENT)
+    let mut headers = HeaderMap::new();
+    super::cookies::clear_auth_cookies(&mut headers, state.auth.config.cookie_secure)?;
+    Ok((StatusCode::NO_CONTENT, headers))
+}
+
+/// Cookie that ties an OAuth login to the browser that started it.
+const OAUTH_STATE_COOKIE: &str = "oauth_state";
+
+/// How long a started OAuth login may take.
+const OAUTH_STATE_TTL_SECS: u64 = 600;
+
+/// The callback URL for `provider`; the same one is needed to start the login
+/// and to exchange the code.
+fn oauth_callback_url(
+    state: &AuthState,
+    provider: &super::oauth::OAuthProvider,
+) -> Result<String, ApiError> {
+    let base = state
+        .auth
+        .config
+        .oauth_redirect_url
+        .as_deref()
+        .ok_or_else(|| ApiError::InternalError("OAUTH_REDIRECT_URL not configured".to_string()))?;
+    Ok(super::oauth::callback_url(base, provider))
 }
 
 /// GET /auth/oauth/{provider} — redirect to OAuth provider.
 pub async fn oauth_redirect(
     State(state): State<AuthState>,
-    headers: HeaderMap,
     Path(provider): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let provider = parse_provider(&provider)?;
@@ -902,134 +908,97 @@ pub async fn oauth_redirect(
         )));
     }
 
-    let redirect_url = state
-        .auth
-        .config
-        .oauth_redirect_url
-        .clone()
-        .ok_or_else(|| ApiError::InternalError("OAUTH_REDIRECT_URL not configured".to_string()))?;
-
+    let redirect_url = oauth_callback_url(&state, &provider)?;
     let (url, csrf) = state.oauth.get_redirect_url(&provider, &redirect_url)?;
 
-    // Bind CSRF to provider + session_id if available
-    let session_id = headers
-        .get("cookie")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cookies| {
-            cookies.split(';').find_map(|c| {
-                let c = c.trim();
-                c.strip_prefix("session=").map(|s| s.to_string())
-            })
-        });
-    let csrf_value = serde_json::json!({
-        "provider": provider.to_string(),
-        "session_id": session_id,
-    });
     state
         .redis
         .cache_set(
             "oauth_csrf",
             csrf.secret(),
-            &csrf_value.to_string(),
-            std::time::Duration::from_secs(600),
+            &provider.to_string(),
+            Duration::from_secs(OAUTH_STATE_TTL_SECS),
         )
         .await?;
 
-    Ok((StatusCode::FOUND, [(header::LOCATION, url)]))
+    let mut headers = HeaderMap::new();
+    super::cookies::set_cookie(
+        &mut headers,
+        OAUTH_STATE_COOKIE,
+        csrf.secret(),
+        OAUTH_STATE_TTL_SECS,
+        true,
+        state.auth.config.cookie_secure,
+    )?;
+    let location = url
+        .parse()
+        .map_err(|_| ApiError::InternalError("invalid provider URL".to_string()))?;
+    headers.insert(header::LOCATION, location);
+    Ok((StatusCode::FOUND, headers))
 }
 
-/// OAuth callback query parameters.
+/// OAuth callback query parameters. The provider sends `error` instead of
+/// `code` when the user cancels.
 #[derive(Debug, Deserialize)]
 pub struct OAuthCallbackQuery {
-    pub code: String,
+    pub code: Option<String>,
     pub state: String,
 }
 
-/// Parsed and validated OAuth state from Redis.
-#[derive(Debug)]
-struct StoredOAuthState {
-    pub provider: String,
-    pub session_id: Option<String>,
-}
-
-/// Parse and validate the JSON value stored in Redis for OAuth CSRF state.
-///
-/// Returns the provider and optional bound session_id.
-/// Falls back to treating the stored value as a plain provider string for
-/// backward compatibility with CSRF tokens created before the JSON format.
-fn parse_stored_oauth_state(stored: &str) -> Result<StoredOAuthState, ApiError> {
-    if let Ok(stored_data) = serde_json::from_str::<serde_json::Value>(stored) {
-        match stored_data["provider"].as_str() {
-            Some(provider) => {
-                let session_id = stored_data["session_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string());
-                return Ok(StoredOAuthState {
-                    provider: provider.to_string(),
-                    session_id,
-                });
-            }
-            None => {
-                return Err(ApiError::Unauthorized(
-                    "Invalid OAuth state: JSON without provider".to_string(),
-                ));
-            }
-        }
-    }
-
-    let provider = stored.to_string();
-    if provider.is_empty() {
-        return Err(ApiError::Unauthorized("Invalid OAuth state".to_string()));
-    }
-    Ok(StoredOAuthState {
-        provider,
-        session_id: None,
-    })
-}
-
-/// Validate that the provider from the stored OAuth state matches the expected provider,
-/// and that an optional session binding is still active.
-fn validate_oauth_state_match(
-    stored: &StoredOAuthState,
-    expected_provider: &str,
-    current_session_id: Option<&str>,
-) -> Result<(), ApiError> {
-    if stored.provider != expected_provider {
-        return Err(ApiError::Unauthorized(
-            "OAuth provider mismatch".to_string(),
-        ));
-    }
-
-    if let Some(ref bound_session_id) = stored.session_id {
-        match current_session_id {
-            Some(sid) if sid == bound_session_id => {}
-            Some(_) => {
-                return Err(ApiError::Unauthorized("OAuth session mismatch".to_string()));
-            }
-            None => {
-                return Err(ApiError::Unauthorized(
-                    "OAuth requires an active session".to_string(),
-                ));
-            }
-        }
-    }
-
-    Ok(())
-}
-
 /// GET /auth/oauth/{provider}/callback — handle OAuth callback.
+///
+/// A browser arrives here by a redirect from the provider, so it is sent on to
+/// the frontend: `/` when signed in, `/login?error=…` otherwise. Clients that do
+/// not ask for HTML get the tokens, or the error, as JSON.
 pub async fn oauth_callback(
     State(state): State<AuthState>,
     headers: HeaderMap,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(provider): Path<String>,
     Query(query): Query<OAuthCallbackQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    let provider = parse_provider(&provider)?;
+) -> Response {
+    let wants_html = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"));
+    let ip = client_ip(&headers, peer.map(|Extension(ConnectInfo(addr))| addr));
+
+    let result = complete_oauth(&state, &headers, &ip, &provider, query).await;
+    if !wants_html {
+        return match result {
+            Ok((cookies, body)) => (StatusCode::OK, cookies, Json(body)).into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
+    let (cookies, path) = match result {
+        Ok((cookies, _)) => (cookies, "/"),
+        Err(ApiError::Conflict(_)) => (HeaderMap::new(), "/login?error=oauth_account_exists"),
+        Err(e) => {
+            tracing::warn!(error = %e, "OAuth login failed");
+            (HeaderMap::new(), "/login?error=oauth_failed")
+        }
+    };
+    // ALLOWED_ORIGIN is the frontend's origin. Unset means that it shares ours.
+    let origin = std::env::var("ALLOWED_ORIGIN").unwrap_or_default();
+    let location = format!("{}{path}", origin.trim_end_matches('/'));
+    (
+        StatusCode::SEE_OTHER,
+        cookies,
+        [(header::LOCATION, location)],
+    )
+        .into_response()
+}
+
+async fn complete_oauth(
+    state: &AuthState,
+    headers: &HeaderMap,
+    ip: &str,
+    provider: &str,
+    query: OAuthCallbackQuery,
+) -> Result<(HeaderMap, TokenResponse), ApiError> {
+    let provider = parse_provider(provider)?;
 
     // Rate limit by IP
-    let ip = client_ip(&headers, peer.map(|Extension(ConnectInfo(addr))| addr));
     check_rate_limit(
         &state.redis,
         &format!("oauth_callback:{ip}"),
@@ -1038,40 +1007,45 @@ pub async fn oauth_callback(
     )
     .await?;
 
+    // The login must finish in the browser that started it. Otherwise an
+    // attacker could have a victim open the attacker's own callback link and
+    // end up signed in to the attacker's account.
+    let started_here =
+        super::cookies::parse_cookie_value(cookie_header(headers), OAUTH_STATE_COOKIE)
+            .is_some_and(|c| super::util::constant_time_str_eq(c, &query.state));
+    let invalid = || ApiError::Unauthorized("Invalid or expired OAuth state".to_string());
+    if !started_here {
+        return Err(invalid());
+    }
+
     // Validate CSRF state token — atomic GETDEL prevents replay attacks
     // even when multiple callbacks race for the same state value
-    let stored: Option<String> = state
+    let stored_provider: String = state
         .redis
         .cache_get_delete("oauth_csrf", &query.state)
-        .await?;
+        .await?
+        .ok_or_else(invalid)?;
+    if stored_provider != provider.to_string() {
+        return Err(ApiError::Unauthorized(
+            "OAuth provider mismatch".to_string(),
+        ));
+    }
 
-    let stored = stored
-        .ok_or_else(|| ApiError::Unauthorized("Invalid or expired OAuth state".to_string()))?;
-
-    let stored_state = parse_stored_oauth_state(&stored)?;
-
-    let current_session_id = headers
-        .get("cookie")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cookies| {
-            cookies.split(';').find_map(|c| {
-                let c = c.trim();
-                c.strip_prefix("session=").map(|s| s.to_string())
-            })
-        });
-
-    validate_oauth_state_match(
-        &stored_state,
-        &provider.to_string(),
-        current_session_id.as_deref(),
-    )?;
+    let code = query
+        .code
+        .ok_or_else(|| ApiError::Unauthorized("OAuth login was cancelled".to_string()))?;
 
     // Exchange code for access token
+    let redirect_url = oauth_callback_url(state, &provider)?;
     let user_info = state
         .oauth
-        .exchange_code(&provider, &query.code)
+        .exchange_code(&provider, &code, &redirect_url)
         .await
-        .map_err(|_e| ApiError::Unauthorized("OAuth authentication failed".to_string()))?;
+        .map_err(|e| {
+            tracing::warn!(provider = %provider, error = %e, "OAuth code exchange failed");
+            ApiError::Unauthorized("OAuth authentication failed".to_string())
+        })?;
+    let name: Option<String> = user_info.name.map(|n| n.chars().take(255).collect());
 
     // Find or create user (UPSERT to handle concurrent OAuth callbacks).
     // An existing account is only signed into when it was created with this
@@ -1082,7 +1056,7 @@ pub async fn oauth_callback(
     let user_id = sqlx::query_scalar::<_, String>(OAUTH_UPSERT_SQL)
     .bind(&id)
     .bind(&user_info.email)
-    .bind(&user_info.name)
+    .bind(&name)
     .bind(provider.to_string())
     .fetch_optional(&state.db)
     .await
@@ -1098,75 +1072,27 @@ pub async fn oauth_callback(
         )
     })?;
 
-    // Create JWT
-    let access_token = state.auth.jwt.create_token(
-        &user_id,
-        &user_info.email,
-        user_info.name.as_deref(),
-        &provider.to_string(),
-    )?;
-
-    let mut refresh_token_bytes = [0u8; 32];
-    getrandom::fill(&mut refresh_token_bytes)
-        .map_err(|e| ApiError::InternalError(format!("failed to generate refresh token: {e}")))?;
-    let refresh_token = hex::encode(refresh_token_bytes);
-    state
-        .redis
-        .cache_set(
-            "refresh",
-            &refresh_token,
-            &user_id,
-            std::time::Duration::from_secs(state.auth.config.refresh_expiry),
-        )
-        .await?;
-
-    let jwt_expiry = state.auth.config.jwt_expiry;
-    let refresh_expiry = state.auth.config.refresh_expiry;
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| ApiError::InternalError("Time went backwards".to_string()))?
-        .as_secs();
-    let session = cache::session::Session {
-        user_id: user_id.clone(),
-        email: user_info.email.clone(),
-        name: user_info.name.clone(),
-        provider: provider.to_string(),
-        created_at: now,
-    };
-    let session_id = state
-        .redis
-        .session_create(&session, std::time::Duration::from_secs(jwt_expiry))
-        .await?;
-
-    let mut cookie_headers = HeaderMap::new();
-    let csrf_token = super::cookies::set_auth_cookies(
-        &mut cookie_headers,
-        &access_token,
-        &refresh_token,
-        Some(&session_id),
-        jwt_expiry,
-        refresh_expiry,
+    let (mut cookies, response) = issue_tokens(
+        state,
+        UserInfo {
+            id: user_id,
+            email: user_info.email,
+            name,
+            provider: provider.to_string(),
+        },
+    )
+    .await?;
+    super::cookies::set_cookie(
+        &mut cookies,
+        OAUTH_STATE_COOKIE,
+        "",
+        0,
+        true,
         state.auth.config.cookie_secure,
     )?;
 
     metrics::counter!("oauth_callbacks_total", "provider" => provider.to_string()).increment(1);
-
-    let response = TokenResponse {
-        access_token,
-        refresh_token,
-        token_type: "Bearer".to_string(),
-        expires_in: state.auth.config.jwt_expiry,
-        csrf_token,
-        user: UserInfo {
-            id: user_id,
-            email: user_info.email,
-            name: user_info.name,
-            provider: provider.to_string(),
-        },
-    };
-
-    Ok((StatusCode::OK, cookie_headers, Json(response)))
+    Ok((cookies, response))
 }
 
 fn parse_provider(s: &str) -> Result<super::oauth::OAuthProvider, ApiError> {
@@ -1492,89 +1418,33 @@ mod route_tests {
     }
 
     #[test]
-    fn parse_stored_oauth_state_valid() {
-        let stored = r#"{"provider":"google","session_id":"sess-1"}"#;
-        let result = parse_stored_oauth_state(stored).unwrap();
-        assert_eq!(result.provider, "google");
-        assert_eq!(result.session_id.unwrap(), "sess-1");
+    fn refresh_value_carries_the_issue_time() {
+        assert_eq!(parse_refresh_value("user-1|1700"), ("user-1", 1700));
+        assert_eq!(parse_refresh_value("user-1"), ("user-1", 0));
+    }
+
+    fn forwarded(value: &str) -> Option<String> {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", value.parse().unwrap());
+        forwarded_ip(&headers)
     }
 
     #[test]
-    fn parse_stored_oauth_state_no_session_id() {
-        let stored = r#"{"provider":"github"}"#;
-        let result = parse_stored_oauth_state(stored).unwrap();
-        assert_eq!(result.provider, "github");
-        assert!(result.session_id.is_none());
+    fn forwarded_ip_ignores_what_the_client_prepended() {
+        // nginx appends the peer it saw; the entries before it are the client's.
+        let real = Some("198.51.100.7".to_string());
+        assert_eq!(forwarded("203.0.113.66, 198.51.100.7"), real);
+        assert_eq!(forwarded("203.0.113.66, 198.51.100.7, 172.18.0.5"), real);
+        assert_eq!(forwarded("not-an-ip, 198.51.100.7"), real);
+        assert_eq!(forwarded("198.51.100.7"), real);
     }
 
     #[test]
-    fn parse_stored_oauth_state_empty_session_id() {
-        let stored = r#"{"provider":"github","session_id":""}"#;
-        let result = parse_stored_oauth_state(stored).unwrap();
-        assert_eq!(result.provider, "github");
-        assert!(result.session_id.is_none());
-    }
-
-    #[test]
-    fn non_json_falls_back_to_plain_string() {
-        let result = parse_stored_oauth_state("not-json").unwrap();
-        assert_eq!(result.provider, "not-json");
-        assert!(result.session_id.is_none());
-    }
-
-    #[test]
-    fn parse_stored_oauth_state_missing_provider() {
-        let stored = r#"{"session_id":"sess-1"}"#;
-        let err = parse_stored_oauth_state(stored).unwrap_err();
-        assert!(matches!(err, ApiError::Unauthorized(_)));
-    }
-
-    #[test]
-    fn validate_oauth_state_match_provider_mismatch() {
-        let stored = StoredOAuthState {
-            provider: "google".to_string(),
-            session_id: None,
-        };
-        let err = validate_oauth_state_match(&stored, "github", None).unwrap_err();
-        assert!(matches!(err, ApiError::Unauthorized(_)));
-    }
-
-    #[test]
-    fn validate_oauth_state_match_no_session_binding() {
-        let stored = StoredOAuthState {
-            provider: "google".to_string(),
-            session_id: None,
-        };
-        assert!(validate_oauth_state_match(&stored, "google", None).is_ok());
-    }
-
-    #[test]
-    fn validate_oauth_state_match_session_mismatch() {
-        let stored = StoredOAuthState {
-            provider: "google".to_string(),
-            session_id: Some("sess-1".to_string()),
-        };
-        let err = validate_oauth_state_match(&stored, "google", Some("sess-2")).unwrap_err();
-        assert!(matches!(err, ApiError::Unauthorized(_)));
-    }
-
-    #[test]
-    fn validate_oauth_state_match_missing_session_when_bound() {
-        let stored = StoredOAuthState {
-            provider: "google".to_string(),
-            session_id: Some("sess-1".to_string()),
-        };
-        let err = validate_oauth_state_match(&stored, "google", None).unwrap_err();
-        assert!(matches!(err, ApiError::Unauthorized(_)));
-    }
-
-    #[test]
-    fn validate_oauth_state_match_session_match() {
-        let stored = StoredOAuthState {
-            provider: "google".to_string(),
-            session_id: Some("sess-1".to_string()),
-        };
-        assert!(validate_oauth_state_match(&stored, "google", Some("sess-1")).is_ok());
+    fn forwarded_ip_falls_back_to_x_real_ip() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "garbage".parse().unwrap());
+        headers.insert("x-real-ip", "198.51.100.7".parse().unwrap());
+        assert_eq!(forwarded_ip(&headers).as_deref(), Some("198.51.100.7"));
     }
 
     #[test]

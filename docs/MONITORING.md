@@ -16,6 +16,8 @@ docker compose -f compose/dev.yml up -d
 docker compose -f compose/monitor.yml up -d
 ```
 
+Next to `compose/prod.yml`, start it with `BACKEND_HOST_ALIAS=unused`. Otherwise Prometheus looks for the backend on the host, where it runs in development.
+
 ### Access Points
 
 | Service | URL | Credentials |

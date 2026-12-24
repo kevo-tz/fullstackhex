@@ -461,8 +461,8 @@ docker exec fullstackhex_db pg_dump -U app_user app_database > backup_$(date +%Y
 # Restore Postgres
 docker exec -i fullstackhex_db psql -U app_user app_database < backup_20260425.sql
 
-# Redis backup (RDB file)
-docker cp fullstackhex_redis:/data/dump.rdb ./redis_backup.rdb
+# Redis: use scripts/backup.sh and scripts/restore.sh. With the append-only file
+# on, Redis ignores a dump.rdb that is merely copied into the container.
 ```
 
 ## Recreating from Scratch
@@ -646,11 +646,7 @@ volumes:
     driver: local
 ```
 
-Both `backend` and `py-api` mount this volume at `/tmp/sidecar`. The socket path becomes `/tmp/sidecar/py-api.sock`. Set in `.env`:
-
-```env
-PYTHON_SIDECAR_SOCKET=/tmp/sidecar/py-api.sock
-```
+Both `backend` and `py-api` mount this volume at `/tmp/sidecar`. `compose/prod.yml` sets the socket path to `/tmp/sidecar/py-api.sock`.
 
 ### TLS Certificates
 
@@ -665,8 +661,8 @@ compose/nginx/certs/privkey.pem
 
 ```bash
 cp .env.example .env
-# Edit .env — replace ALL CHANGE_ME values and set PYTHON_SIDECAR_SOCKET
-docker compose -f compose/prod.yml up -d
+# Edit .env — replace ALL CHANGE_ME values and use service names instead of localhost (see DEPLOY.md)
+docker compose --env-file .env -f compose/prod.yml up -d
 ```
 
 ### Deploy to a VPS
@@ -685,13 +681,14 @@ Sync the stack to a remote server via SSH + rsync and run `docker compose`.
 
 **Deploy:**
 ```bash
-rsync -avz compose/ nginx/ .env "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
-ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose -f compose/prod.yml up -d --wait"
+rsync -avzR --exclude target --exclude node_modules --exclude .venv --exclude "compose/nginx/certs/*.pem" \
+  compose backend frontend py-api .dockerignore .env "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
+ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose --env-file .env -f compose/prod.yml up -d --build --wait"
 ```
 
 **Restart (pull latest images):**
 ```bash
-ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose pull && docker compose -f compose/prod.yml up -d"
+ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose --env-file .env -f compose/prod.yml pull --ignore-buildable && docker compose --env-file .env -f compose/prod.yml up -d"
 ```
 
 **PostgreSQL backups:**

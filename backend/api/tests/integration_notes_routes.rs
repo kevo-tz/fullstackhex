@@ -623,3 +623,86 @@ async fn notes_list_keyset_pagination() {
     assert_eq!(garbage["items"].as_array().unwrap().len(), 10);
     assert_eq!(garbage["has_more"], true);
 }
+
+async fn send_json(
+    app: &axum::Router,
+    token: &str,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, String) {
+    let request = Request::builder()
+        .uri(uri)
+        .method(method)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+#[serial]
+async fn notes_limits_count_characters_and_reject_nul() {
+    let Some((state, pool)) = connect_db().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
+        eprintln!("SKIP: DATABASE_URL not set or unreachable");
+        return;
+    };
+    let app = router_with_state(state);
+    let email = format!("notes-limits-{}@example.com", Uuid::new_v4());
+    let (_, token) = create_test_user(&pool, &test_auth_service(), &email).await;
+    let post = |title: String, body: String| {
+        let note = serde_json::json!({ "title": title, "body": body });
+        let (app, token) = (&app, &token);
+        async move { send_json(app, token, "POST", "/notes", note).await.0 }
+    };
+
+    assert_eq!(post("é".repeat(255), "".into()).await, 201);
+    assert_eq!(post("é".repeat(256), "".into()).await, 422);
+    // 100 KB of text that needs escaping is about 200 KB of JSON.
+    assert_eq!(post("lines".into(), "\n".repeat(100_000)).await, 201);
+    assert_eq!(post("lines".into(), "\n".repeat(100_001)).await, 422);
+    // Postgres cannot store NUL in text columns.
+    assert_eq!(post("nul\0".into(), "".into()).await, 422);
+    assert_eq!(post("nul".into(), "a\0b".into()).await, 422);
+}
+
+#[tokio::test]
+#[serial]
+async fn maintenance_mode_and_metrics_cover_nested_routes() {
+    let Some((state, pool)) = connect_db().await else {
+        assert!(
+            std::env::var_os("REQUIRE_SERVICES").is_none(),
+            "required test service unavailable (REQUIRE_SERVICES is set)"
+        );
+        eprintln!("SKIP: DATABASE_URL not set or unreachable");
+        return;
+    };
+    let email = format!("notes-maint-{}@example.com", Uuid::new_v4());
+    let (_, token) = create_test_user(&pool, &test_auth_service(), &email).await;
+
+    let app = router_with_state(state);
+    let uri = format!("/notes/{}", Uuid::new_v4());
+    let (status, _) = send_json(&app, &token, "GET", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, metrics) = send_json(&app, &token, "GET", "/metrics", Value::Null).await;
+    assert!(metrics.contains(r#"route="/notes/{id}",status="404""#));
+
+    let (mut state, _) = connect_db().await.unwrap();
+    Arc::get_mut(&mut state.health)
+        .unwrap()
+        .feature_flags
+        .maintenance_mode = true;
+    let app = router_with_state(state);
+    let (status, body) = send_json(&app, &token, "GET", "/notes", Value::Null).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, _) = send_json(&app, &token, "GET", "/health", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+}

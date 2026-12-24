@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach } from "vitest";
-import { setStatus, setDetail } from "../../src/lib/health-ui";
+import { setStatus, setDetail, showService } from "../../src/lib/health-ui";
 
 function buildDashboardHTML(): string {
   return `<!DOCTYPE html>
@@ -184,5 +184,34 @@ describe("Dashboard health status display", () => {
         "ok",
       );
     });
+  });
+});
+
+describe("showService", () => {
+  beforeEach(() => {
+    document.body.innerHTML = ["db", "python", "auth"]
+      .map((id) => `<i id="dot-${id}"></i><i id="text-${id}"></i><i id="detail-${id}"></i><i id="diag-${id}"></i>`)
+      .join("");
+  });
+  const shown = (id: string) =>
+    ["dot", "text", "detail", "diag"].map((part) => {
+      const el = document.getElementById(`${part}-${id}`)!;
+      return part === "dot" ? el.className : el.textContent;
+    });
+
+  test("a recovered service loses its old error", () => {
+    showService("db", { status: "error", error: "refused" });
+    expect(shown("db")).toEqual(["dot error", "error: refused", "", "refused"]);
+    showService("db", { status: "ok" });
+    expect(shown("db")).toEqual(["dot ok", "ok", "", ""]);
+  });
+
+  test("disabled services are not errors", () => {
+    showService("auth", { status: "disabled" });
+    expect(shown("auth").slice(0, 2)).toEqual(["dot degraded", "disabled"]);
+    showService("auth", { status: "ok" });
+    expect(shown("auth")).toEqual(["dot ok", "enabled", "", ""]);
+    showService("python", { status: "unavailable" });
+    expect(shown("python").slice(0, 2)).toEqual(["dot degraded", "not running"]);
   });
 });

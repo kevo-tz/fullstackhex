@@ -9,6 +9,8 @@
 
 networks:
   fullstackhex-network:
+    # Same name as in dev.yml: monitor.yml joins this network by name.
+    name: fullstackhex-network
     driver: bridge
     ipam:
       config:
@@ -42,6 +44,8 @@ services:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./nginx/certs:/etc/nginx/certs:ro
       - ./nginx/certbot-data:/var/www/certbot:ro
+    # Reload every 6 hours to pick up certificates that certbot renewed.
+    command: ["/bin/sh", "-c", "while :; do sleep 6h; nginx -s reload; done & exec nginx -g 'daemon off;'"]
     depends_on:
       backend:
         condition: service_healthy
@@ -77,6 +81,47 @@ services:
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?RUSTFS_ACCESS_KEY must be set in .env}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?RUSTFS_SECRET_KEY must be set in .env}
       PYTHON_SIDECAR_SOCKET: /tmp/sidecar/py-api.sock
+      # Keeps password reset tokens out of the logs.
+      PRODUCTION: "true"
+      # nginx is the only way in, so its X-Forwarded-For names the client.
+      TRUST_PROXY: "true"
+      # A name without a value is passed on from .env, and left unset (so the
+      # backend uses its default) when .env does not have it.
+      SIDECAR_SHARED_SECRET:
+      JWT_SECRET:
+      JWT_ISSUER:
+      JWT_EXPIRY:
+      JWT_REFRESH_EXPIRY:
+      AUTH_MODE:
+      AUTH_FAIL_OPEN_ON_REDIS_ERROR:
+      GOOGLE_CLIENT_ID:
+      GOOGLE_CLIENT_SECRET:
+      GITHUB_CLIENT_ID:
+      GITHUB_CLIENT_SECRET:
+      OAUTH_REDIRECT_URL:
+      # Exact browser origin, e.g. https://app.example.com. Unset, the /live
+      # WebSocket requires Origin to match the forwarded Host.
+      ALLOWED_ORIGIN:
+      DB_MAX_CONNECTIONS:
+      REDIS_KEY_PREFIX:
+      RUSTFS_PUBLIC_ENDPOINT:
+      RUSTFS_BUCKET:
+      RUSTFS_REGION:
+      RUSTFS_AUTO_CREATE_BUCKET:
+      WS_MAX_CONNECTIONS:
+      WS_IDLE_TIMEOUT_SECS:
+      WS_PER_USER_MAX:
+      RATE_LIMIT_REGISTER_MAX:
+      RATE_LIMIT_REGISTER_WINDOW:
+      RATE_LIMIT_LOGIN_IP_MAX:
+      RATE_LIMIT_LOGIN_IP_WINDOW:
+      RATE_LIMIT_LOGIN_EMAIL_MAX:
+      RATE_LIMIT_LOGIN_EMAIL_WINDOW:
+      RATE_LIMIT_FORGOT_MAX:
+      RATE_LIMIT_FORGOT_WINDOW:
+      RATE_LIMIT_OAUTH_CALLBACK_MAX:
+      RATE_LIMIT_OAUTH_CALLBACK_WINDOW:
+      FEATURE_MAINTENANCE:
     volumes:
       - sidecar_socket:/tmp/sidecar
     depends_on:
@@ -118,9 +163,8 @@ services:
       PYTHON_LOG_LEVEL: ${PYTHON_LOG_LEVEL:-info}
       PYTHON_SIDECAR_SOCKET: /tmp/sidecar/py-api.sock
       SIDECAR_SHARED_SECRET: ${SIDECAR_SHARED_SECRET}
-      # Optional: exact browser origin for the /live WebSocket (e.g. https://app.example.com:8443).
-      # Unset, the backend requires Origin to match the forwarded Host.
-      ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-}
+      # Replay protection for signed requests
+      REDIS_URL: ${REDIS_URL:?REDIS_URL must be set in .env}
     volumes:
       - sidecar_socket:/tmp/sidecar
     depends_on:
@@ -164,7 +208,8 @@ services:
       backend:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:4321/"]
+      # The slim Node image has neither wget nor curl.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4321/').then(r => process.exit(r.status < 500 ? 0 : 1), () => process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -210,7 +255,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 60s  # the first start creates the database
     networks:
       - fullstackhex-network
     deploy:
@@ -273,8 +318,8 @@ services:
       RUSTFS_ADDRESS: 0.0.0.0:9000
       RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
       RUSTFS_CONSOLE_ENABLE: "true"
-      RUSTFS_CORS_ORIGINS: ${RUSTFS_CORS_ORIGINS:?RUSTFS_CORS_ORIGINS must be set in .env}
-      RUSTFS_CONSOLE_CORS_ORIGINS: ${RUSTFS_CORS_ORIGINS}
+      RUSTFS_CORS_ALLOWED_ORIGINS: ${RUSTFS_CORS_ORIGINS:?RUSTFS_CORS_ORIGINS must be set in .env}
+      RUSTFS_CONSOLE_CORS_ALLOWED_ORIGINS: ${RUSTFS_CORS_ORIGINS}
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?RUSTFS_ACCESS_KEY must be set in .env}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?RUSTFS_SECRET_KEY must be set in .env}
       RUSTFS_BROWSER: "off"
@@ -370,7 +415,8 @@ services:
     volumes:
       - ./nginx/certs:/etc/letsencrypt
       - ./nginx/certbot-data:/var/www/certbot
-    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot; sleep 12h; done'"
+      - ./nginx/certbot-deploy-hook.sh:/certbot-deploy-hook.sh:ro
+    entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot --deploy-hook /certbot-deploy-hook.sh; sleep 12h & wait $${!}; done'"
     depends_on:
       nginx:
         condition: service_started

@@ -55,11 +55,18 @@ export const prerender = true;
 </Layout>
 
 <script>
+  import { errorMessage } from "../../lib/api-error";
+
   let nextCursor: string | null = null;
   let hasMore = true;
   const perPage = 20;
+  let loading = false;
+  let retryAppends = false;
 
   async function loadNotes(append = false) {
+    if (loading) return;
+    loading = true;
+    retryAppends = append;
     if (!append) {
       document.getElementById("notes-loading")!.classList.remove("hidden");
       document.getElementById("notes-table")!.classList.add("hidden");
@@ -72,9 +79,7 @@ export const prerender = true;
       if (nextCursor) params.set("cursor", nextCursor);
       const res = await fetch(`/api/notes?${params}`);
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        const errMsg = typeof body?.error === "string" ? body.error : body?.error?.message || `HTTP ${res.status}`;
-        throw new Error(errMsg);
+        throw new Error(await errorMessage(res));
       }
       const data = await res.json();
       const notes: Array<{ id: string; title: string; created_at: string }> = data.items ?? [];
@@ -103,7 +108,8 @@ export const prerender = true;
           <td data-label="Created">${formatDate(n.created_at)}</td>
         </tr>
       `).join("");
-      tbody.innerHTML = append ? tbody.innerHTML + rows : rows;
+      if (!append) tbody.replaceChildren();
+      tbody.insertAdjacentHTML("beforeend", rows);
 
       renderLoadMore();
     } catch (err) {
@@ -111,6 +117,8 @@ export const prerender = true;
       document.getElementById("notes-error")!.classList.remove("hidden");
       document.getElementById("notes-error-msg")!.textContent =
         err instanceof Error ? err.message : "Couldn't load notes";
+    } finally {
+      loading = false;
     }
   }
 
@@ -136,7 +144,7 @@ export const prerender = true;
   }
 
   document.getElementById("notes-retry-btn")?.addEventListener("click", () => {
-    loadNotes(false);
+    loadNotes(retryAppends);
   });
 
   loadNotes();

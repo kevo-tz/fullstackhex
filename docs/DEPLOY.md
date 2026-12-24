@@ -12,17 +12,29 @@ Production deployment — use `docker compose` directly. Previous Makefile targe
 
 ## Manual Deploy
 
-Sync files and start the production stack:
+The images are built on the server, so sync the sources too, then start the production stack:
 
 ```bash
-rsync -avz compose/ nginx/ .env "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
-ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose -f compose/prod.yml up -d --wait"
+rsync -avzR --exclude target --exclude node_modules --exclude .venv --exclude "compose/nginx/certs/*.pem" \
+  compose backend frontend py-api .dockerignore .env "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/"
+ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose --env-file .env -f compose/prod.yml up -d --build --wait"
+```
+
+Compose looks for `.env` next to the compose file, so every command names the one in the repository root with `--env-file .env`.
+
+Inside the stack, services reach each other by name. In the production `.env`, replace `localhost` and the host ports:
+
+```env
+DATABASE_URL=postgres://app_user:<password>@postgres:5432/app_database
+REDIS_URL=redis://:<password>@redis:6379
+RUSTFS_ENDPOINT=http://rustfs:9000
+ALLOWED_ORIGIN=https://app.example.com
 ```
 
 ## Stop Production
 
 ```bash
-ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose -f compose/prod.yml down"
+ssh "$DEPLOY_USER@$DEPLOY_HOST" "cd $DEPLOY_PATH && docker compose --env-file .env -f compose/prod.yml down"
 ```
 
 ## Nginx Config
@@ -50,5 +62,5 @@ No automated deploy lock exists currently. Use `flock` manually if you need to p
 Poll health endpoints until all services report healthy:
 
 ```bash
-ssh "$DEPLOY_USER@$DEPLOY_HOST" "curl -f https://localhost/health"
+ssh "$DEPLOY_USER@$DEPLOY_HOST" "curl -fk https://localhost/health"
 ```

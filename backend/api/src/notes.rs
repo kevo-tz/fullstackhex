@@ -140,6 +140,30 @@ pub async fn list_notes(
     ))
 }
 
+const MAX_TITLE_CHARS: usize = 255;
+const MAX_BODY_BYTES: usize = 100_000;
+
+/// Largest request for a note. JSON may escape every byte of the text as six
+/// characters (`\u0001`), so this leaves room for the longest valid note.
+pub(crate) const MAX_REQUEST_BYTES: usize = 6 * (MAX_BODY_BYTES + 4 * MAX_TITLE_CHARS) + 1024;
+
+/// Check a note's text against the limits and the columns it is stored in.
+fn validate_note(title: &str, body: &str) -> Result<(), ApiError> {
+    let error = if title.trim().is_empty() {
+        "title is required"
+    } else if title.chars().count() > MAX_TITLE_CHARS {
+        "title must be 255 characters or fewer"
+    } else if body.len() > MAX_BODY_BYTES {
+        "body must be 100KB or fewer"
+    } else if title.contains('\0') || body.contains('\0') {
+        // Postgres text columns cannot hold NUL.
+        "text must not contain NUL characters"
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::ValidationError(error.into()))
+}
+
 /// Create a new note.
 pub async fn create_note(
     auth: auth::middleware::AuthUser,
@@ -148,19 +172,7 @@ pub async fn create_note(
 ) -> Result<impl IntoResponse, ApiError> {
     let pool = state.db_pool()?;
 
-    if input.title.trim().is_empty() {
-        return Err(ApiError::ValidationError("title is required".into()));
-    }
-    if input.title.len() > 255 {
-        return Err(ApiError::ValidationError(
-            "title must be 255 characters or fewer".into(),
-        ));
-    }
-    if input.body.len() > 100_000 {
-        return Err(ApiError::ValidationError(
-            "body must be 100KB or fewer".into(),
-        ));
-    }
+    validate_note(&input.title, &input.body)?;
 
     let r = sqlx::query_as::<_, (String, String, String, String, DateTime<Utc>, DateTime<Utc>)>(
         r#"
@@ -234,19 +246,7 @@ pub async fn update_note(
         Uuid::parse_str(&id).map_err(|_| ApiError::ValidationError("invalid note id".into()))?;
     let pool = state.db_pool()?;
 
-    if input.title.trim().is_empty() {
-        return Err(ApiError::ValidationError("title is required".into()));
-    }
-    if input.title.len() > 255 {
-        return Err(ApiError::ValidationError(
-            "title must be 255 characters or fewer".into(),
-        ));
-    }
-    if input.body.len() > 100_000 {
-        return Err(ApiError::ValidationError(
-            "body must be 100KB or fewer".into(),
-        ));
-    }
+    validate_note(&input.title, &input.body)?;
 
     let r = sqlx::query_as::<_, (String, String, String, String, DateTime<Utc>, DateTime<Utc>)>(
         r#"

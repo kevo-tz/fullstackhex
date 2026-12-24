@@ -22,6 +22,7 @@ Auth is disabled when `JWT_SECRET` is unset or `CHANGE_ME`. The health dashboard
 | `JWT_ISSUER` | `fullstackhex` | Issuer claim in tokens. |
 | `JWT_EXPIRY` | `900` | Access token lifetime in seconds (15 min). |
 | `JWT_REFRESH_EXPIRY` | `604800` | Refresh token lifetime (7 days). |
+| `OAUTH_REDIRECT_URL` | `http://localhost:8001/auth/oauth` | Base of the OAuth callback URLs; `/{provider}/callback` is appended. |
 | `AUTH_MODE` | `both` | `bearer`, `cookie`, or `both`. Bearer takes precedence in `both` mode. |
 
 ## Endpoints
@@ -30,15 +31,15 @@ Auth is disabled when `JWT_SECRET` is unset or `CHANGE_ME`. The health dashboard
 |--------|------|------|-------------|
 | POST | `/auth/register` | None | Create user with email/password. |
 | POST | `/auth/login` | None | Login, returns JWT + refresh token. |
-| POST | `/auth/logout` | Required | Blacklists JTI, destroys session. |
-| POST | `/auth/refresh` | None | Exchange refresh token for new JWT. |
+| POST | `/auth/logout` | Login or refresh token | Revokes the access tokens, the refresh token and the session of this client, and clears its cookies. Works with the refresh token alone, after the access token has expired. |
+| POST | `/auth/refresh` | None | Exchange a refresh token (JSON body or cookie) for a new JWT and refresh token. Browsers also get a new session. |
 | GET | `/auth/me` | Required | Return current user info. |
-| DELETE | `/auth/me` | Required | Delete account and all sessions. |
+| DELETE | `/auth/me` | Required | Delete the account and revoke all its sessions and tokens. |
 | POST | `/auth/forgot-password` | None | Request password reset (Redis token, 1h TTL, rate-limited). |
-| POST | `/auth/reset-password` | None | Reset password with token from email. |
+| POST | `/auth/reset-password` | None | Reset password with token from email. Revokes all sessions and tokens of the user. |
 | GET | `/auth/providers` | None | List configured OAuth providers. |
 | GET | `/auth/oauth/{provider}` | None | Start OAuth login (google, github). |
-| GET | `/auth/oauth/{provider}/callback` | None | OAuth callback. |
+| GET | `/auth/oauth/{provider}/callback` | None | OAuth callback. A browser is sent on to the frontend; other clients get JSON. |
 
 ## OAuth Providers
 
@@ -61,6 +62,12 @@ Auth is disabled when `JWT_SECRET` is unset or `CHANGE_ME`. The health dashboard
    GITHUB_CLIENT_ID=your-client-id
    GITHUB_CLIENT_SECRET=your-client-secret
    ```
+
+### Production
+
+nginx serves the backend under `/api/`, so set `OAUTH_REDIRECT_URL=https://<host>/api/auth/oauth` and register `https://<host>/api/auth/oauth/{provider}/callback` with the provider.
+
+The login start sets a short-lived `oauth_state` cookie, and the callback must come from the browser that holds it. Otherwise an attacker could sign a victim into the attacker's account.
 
 ### Account linking
 
@@ -117,7 +124,13 @@ The sidecar rebuilds the payload from the request it received, so a signature is
 
 Sessions are stored in Redis with configurable TTL. Session cookies are `HttpOnly`, `SameSite=Lax`, `Path=/`.
 
-Logout destroys the Redis session, blacklists the JWT's JTI for the remaining token lifetime, and clears the session cookie.
+Logout destroys the Redis session, deletes the refresh token, blacklists the JTI of the access tokens, and clears the cookies.
+
+A password reset or account deletion records the time in `user_revoked:{user_id}`. Tokens issued to the user before that time are refused.
+
+Each backend process remembers a session it read for 30 seconds. With several backend processes, a session that was ended through one of them can work for that long on another.
+
+In the browser, `frontend/src/lib/session.ts` refreshes an expired login once and repeats the request.
 
 ## WebSocket Auth
 

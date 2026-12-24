@@ -6,25 +6,31 @@ import type { APIRoute } from "astro";
 const BACKEND =
   import.meta.env.VITE_RUST_BACKEND_URL || "http://localhost:8001";
 
+const FORWARDED_HEADERS = [
+  "accept",
+  "authorization",
+  "content-type",
+  "cookie",
+  "x-csrf-token",
+  "x-forwarded-for",
+  "x-trace-id",
+];
+
 export const ALL: APIRoute = async ({ request, params }) => {
   const route = params.route || "";
   const url = `${BACKEND}/auth/${route}${new URL(request.url).search}`;
 
   const headers = new Headers();
-  const ct = request.headers.get("content-type");
-  if (ct) headers.set("content-type", ct);
-  const auth = request.headers.get("authorization");
-  if (auth) headers.set("authorization", auth);
-  const cookie = request.headers.get("cookie");
-  if (cookie) headers.set("cookie", cookie);
-  const traceId = request.headers.get("x-trace-id");
-  if (traceId) headers.set("x-trace-id", traceId);
-  const xForwardedFor = request.headers.get("x-forwarded-for");
-  if (xForwardedFor) headers.set("x-forwarded-for", xForwardedFor);
+  for (const name of FORWARDED_HEADERS) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
 
   const init: RequestInit = {
     method: request.method,
     headers,
+    // OAuth redirects are for the browser, together with their cookies.
+    redirect: "manual",
   };
 
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -38,6 +44,9 @@ export const ALL: APIRoute = async ({ request, params }) => {
     // set-cookie, caching, etc.) so the auth proxy is fully transparent.
     // Using Headers() constructor which normalizes header names.
     const responseHeaders = new Headers(backendRes.headers);
+    // fetch() has already decoded the body, so these no longer describe it.
+    responseHeaders.delete("content-encoding");
+    responseHeaders.delete("content-length");
 
     return new Response(backendRes.body, {
       status: backendRes.status,

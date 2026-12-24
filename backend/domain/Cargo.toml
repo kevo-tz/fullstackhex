@@ -16,9 +16,10 @@ thiserror = "2"
 cache = { path = "../cache", optional = true }
 db = { path = "../db", optional = true }
 sqlx = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 [features]
-api = ["dep:axum"]
+api = ["dep:axum", "dep:tracing"]
 cache-conv = ["dep:cache"]
 db-conv = ["dep:db"]
 sqlx-conv = ["dep:sqlx"]

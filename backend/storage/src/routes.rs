@@ -10,17 +10,39 @@ use auth::middleware::AuthUser;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use domain::error::ApiError;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
+use super::client::{IDLE_TIMEOUT, UploadBody, body_stream};
+
 /// Shared state for storage routes.
 #[derive(Clone)]
 pub struct StorageState {
-    pub client: reqwest::Client,
-    pub config: super::StorageConfig,
+    client: reqwest::Client,
+    /// Without a read timeout, for the requests that watch the time themselves:
+    /// object bodies ([`UploadBody`], [`body_stream`]) and assembling parts.
+    streaming_client: reqwest::Client,
+    config: super::StorageConfig,
+}
+
+impl StorageState {
+    /// No total timeout: a large transfer may take long, but a server that
+    /// stops answering must not hold the request forever.
+    pub fn new(config: super::StorageConfig) -> Self {
+        let builder =
+            || reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(5));
+        Self {
+            client: builder()
+                .read_timeout(IDLE_TIMEOUT)
+                .build()
+                .expect("static client configuration"),
+            streaming_client: builder().build().expect("static client configuration"),
+            config,
+        }
+    }
 }
 
 /// Presigned URL request body.
@@ -45,23 +67,67 @@ pub struct ListQuery {
     pub prefix: Option<String>,
 }
 
+/// Largest single upload, and largest body accepted without a Content-Length
+/// (which has to be buffered to learn its size).
+pub const MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Largest part S3 accepts in a multipart upload.
+const MAX_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Turn a request body into one whose length is known, as S3 requires.
+///
+/// With a Content-Length the body is streamed through (the HTTP server holds
+/// the client to it). Without one (chunked) it is buffered.
+async fn sized_body(
+    headers: &HeaderMap,
+    body: Body,
+    max_bytes: u64,
+) -> Result<UploadBody, ApiError> {
+    let too_large =
+        |max: u64| ApiError::PayloadTooLarge(format!("Upload exceeds the maximum of {max} bytes"));
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if let Some(length) = declared {
+        if length > max_bytes {
+            return Err(too_large(max_bytes));
+        }
+        return Ok(UploadBody::new(length, body.into_data_stream()));
+    }
+    let max_buffered = max_bytes.min(MAX_UPLOAD_BYTES);
+    let mut stream = body.into_data_stream();
+    let mut buffer = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|e| ApiError::ValidationError(format!("Failed to read the upload: {e}")))?;
+        if (buffer.len() + chunk.len()) as u64 > max_buffered {
+            return Err(too_large(max_buffered));
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    let length = buffer.len() as u64;
+    let whole = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(buffer.into())]);
+    Ok(UploadBody::new(length, whole))
+}
+
 /// PUT /storage/{key} — upload a file with streaming body.
 pub async fn upload(
     State(state): State<StorageState>,
     auth_user: AuthUser,
     Path(key): Path<String>,
+    headers: HeaderMap,
     body: Body,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_storage_key(&key)?;
     let key = user_key(&auth_user.user_id, &key);
-    let stream = body.into_data_stream();
-    let reqwest_body = reqwest::Body::wrap_stream(stream);
+    let body = sized_body(&headers, body, MAX_UPLOAD_BYTES).await?;
     super::client::upload_streaming(
-        &state.client,
+        &state.streaming_client,
         &state.config,
         &key,
         "application/octet-stream",
-        reqwest_body,
+        body,
     )
     .await?;
 
@@ -76,7 +142,8 @@ pub async fn download(
 ) -> Result<impl IntoResponse, ApiError> {
     validate_storage_key(&key)?;
     let key = user_key(&auth_user.user_id, &key);
-    let resp = super::client::download_streaming(&state.client, &state.config, &key).await?;
+    let resp =
+        super::client::download_streaming(&state.streaming_client, &state.config, &key).await?;
 
     let content_type = resp
         .headers()
@@ -84,17 +151,24 @@ pub async fn download(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
+    let mut headers = HeaderMap::new();
+    if let Ok(value) = content_type.parse() {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    // Lets the client show progress and notice a cut-off download.
+    if let Some(length) = resp.content_length() {
+        headers.insert(header::CONTENT_LENGTH, length.into());
+    }
 
-    let stream = resp
-        .bytes_stream()
-        .map(|r| r.map_err(|e| axum::Error::new(std::io::Error::other(e))));
+    // The status is already sent, so a failure can only cut the download off.
+    let stream = body_stream(resp, IDLE_TIMEOUT).inspect(move |chunk| {
+        if let Err(e) = chunk {
+            tracing::warn!(key = %key, error = %e, "download cut off");
+        }
+    });
     let body = Body::from_stream(stream);
 
-    Ok((
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, content_type)],
-        body,
-    ))
+    Ok((StatusCode::OK, headers, body))
 }
 
 /// DELETE /storage/{key} — delete file.
@@ -124,7 +198,14 @@ pub async fn list(
         .prefix
         .map(|p| user_key(&auth_user.user_id, &p))
         .unwrap_or_else(|| format!("users/{}/", auth_user.user_id));
-    let objects = super::client::list(&state.client, &state.config, &prefix).await?;
+    let mut objects = super::client::list(&state.client, &state.config, &prefix).await?;
+    // Report keys the way the other routes take them, without the namespace.
+    let namespace = user_key(&auth_user.user_id, "");
+    for object in &mut objects {
+        if let Some(key) = object.key.strip_prefix(&namespace) {
+            object.key = key.to_string();
+        }
+    }
     Ok(Json(objects))
 }
 
@@ -145,6 +226,12 @@ pub async fn presign(
         ));
     }
     let expiry_secs = body.expiry_secs.unwrap_or(3600);
+    let max_expiry = super::client::MAX_PRESIGN_EXPIRY.as_secs();
+    if !(1..=max_expiry).contains(&expiry_secs) {
+        return Err(ApiError::ValidationError(format!(
+            "expiry_secs must be between 1 and {max_expiry}"
+        )));
+    }
     validate_storage_key(&body.key)?;
     let key = user_key(&auth_user.user_id, &body.key);
 
@@ -189,9 +276,14 @@ pub async fn init_multipart(
         .content_type
         .as_deref()
         .unwrap_or("application/octet-stream");
-    let upload =
+    if content_type.parse::<HeaderValue>().is_err() {
+        return Err(ApiError::ValidationError("Invalid content type".into()));
+    }
+    let mut upload =
         super::client::create_multipart_upload(&state.client, &state.config, &key, content_type)
             .await?;
+    // The key for the part and complete routes, which add the namespace again.
+    upload.key = body.key;
     Ok((StatusCode::CREATED, Json(upload)))
 }
 
@@ -200,19 +292,20 @@ pub async fn upload_part(
     State(state): State<StorageState>,
     auth_user: AuthUser,
     Path((key, upload_id, part_number)): Path<(String, String, u32)>,
+    headers: HeaderMap,
     body: Body,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_storage_key(&key)?;
     validate_upload_id(&upload_id)?;
     let key = user_key(&auth_user.user_id, &key);
-    let stream = body.into_data_stream();
+    let body = sized_body(&headers, body, MAX_PART_BYTES).await?;
     let part = super::client::upload_part_streaming(
-        &state.client,
+        &state.streaming_client,
         &state.config,
         &key,
         &upload_id,
         part_number,
-        reqwest::Body::wrap_stream(stream),
+        body,
     )
     .await?;
     Ok((StatusCode::OK, Json(part)))
@@ -229,7 +322,7 @@ pub async fn complete_multipart(
     validate_upload_id(&upload_id)?;
     let key = user_key(&auth_user.user_id, &key);
     super::client::complete_multipart_upload(
-        &state.client,
+        &state.streaming_client,
         &state.config,
         &key,
         &upload_id,
@@ -254,7 +347,6 @@ pub async fn abort_multipart(
 
 /// Validate a storage key — prevents path traversal and injection attacks.
 fn validate_storage_key(key: &str) -> Result<(), ApiError> {
-    use std::path::{Component, Path};
     if key.is_empty() {
         return Err(ApiError::ValidationError("Invalid storage key".to_string()));
     }
@@ -263,10 +355,12 @@ fn validate_storage_key(key: &str) -> Result<(), ApiError> {
     if decoded.contains('\0') || decoded.contains('\\') {
         return Err(ApiError::ValidationError("Invalid storage key".to_string()));
     }
-    for component in Path::new(&*decoded).components() {
-        if matches!(component, Component::ParentDir) {
-            return Err(ApiError::ValidationError("Invalid storage key".to_string()));
-        }
+    // `.` and `..` segments would be resolved away in the URL sent to S3.
+    if decoded
+        .split('/')
+        .any(|segment| matches!(segment, "." | ".."))
+    {
+        return Err(ApiError::ValidationError("Invalid storage key".to_string()));
     }
     Ok(())
 }
@@ -301,7 +395,9 @@ mod tests {
     fn storage_key_rejects_parent_dir() {
         assert!(validate_storage_key("../../users/other/x").is_err());
         assert!(validate_storage_key("a/..%2F..%2Fb").is_err());
+        assert!(validate_storage_key("a/./b").is_err());
         assert!(validate_storage_key("a/b.txt").is_ok());
+        assert!(validate_storage_key("..a/b..").is_ok());
     }
 
     #[test]
@@ -316,18 +412,15 @@ mod tests {
 
     #[tokio::test]
     async fn multipart_handlers_reject_traversal_keys() {
-        let state = StorageState {
-            client: reqwest::Client::new(),
-            config: crate::StorageConfig {
-                endpoint: "http://127.0.0.1:9".to_string(),
-                public_endpoint: "http://127.0.0.1:9".to_string(),
-                access_key: "k".to_string(),
-                secret_key: "s".to_string(),
-                bucket: "b".to_string(),
-                region: "us-east-1".to_string(),
-                auto_create_bucket: false,
-            },
-        };
+        let state = StorageState::new(crate::StorageConfig {
+            endpoint: "http://127.0.0.1:9".to_string(),
+            public_endpoint: "http://127.0.0.1:9".to_string(),
+            access_key: "k".to_string(),
+            secret_key: "s".to_string(),
+            bucket: "b".to_string(),
+            region: "us-east-1".to_string(),
+            auto_create_bucket: false,
+        });
         let user = || auth::middleware::AuthUser {
             user_id: "user-1".to_string(),
             email: "a@b.com".to_string(),
@@ -356,6 +449,7 @@ mod tests {
             State(state),
             user(),
             Path((evil, "id".to_string(), 1)),
+            HeaderMap::new(),
             Body::empty(),
         )
         .await;
@@ -377,18 +471,15 @@ mod tests {
 
     #[tokio::test]
     async fn presign_handler_returns_url() {
-        let state = StorageState {
-            client: reqwest::Client::new(),
-            config: crate::StorageConfig {
-                endpoint: "http://localhost:9000".to_string(),
-                public_endpoint: "http://pub.local:9000".to_string(),
-                access_key: "dummy_access_key".to_string(),
-                secret_key: "dummy_secret_key".to_string(),
-                bucket: "test-bucket".to_string(),
-                region: "us-east-1".to_string(),
-                auto_create_bucket: false,
-            },
-        };
+        let state = StorageState::new(crate::StorageConfig {
+            endpoint: "http://localhost:9000".to_string(),
+            public_endpoint: "http://pub.local:9000".to_string(),
+            access_key: "dummy_access_key".to_string(),
+            secret_key: "dummy_secret_key".to_string(),
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            auto_create_bucket: false,
+        });
 
         let auth_user = auth::middleware::AuthUser {
             user_id: "user-123".to_string(),
@@ -438,18 +529,15 @@ mod tests {
 
     #[tokio::test]
     async fn presign_handler_uses_defaults() {
-        let state = StorageState {
-            client: reqwest::Client::new(),
-            config: crate::StorageConfig {
-                endpoint: "http://localhost:9000".to_string(),
-                public_endpoint: "http://pub.local:9000".to_string(),
-                access_key: "dummy_access_key".to_string(),
-                secret_key: "dummy_secret_key".to_string(),
-                bucket: "test-bucket".to_string(),
-                region: "us-east-1".to_string(),
-                auto_create_bucket: false,
-            },
-        };
+        let state = StorageState::new(crate::StorageConfig {
+            endpoint: "http://localhost:9000".to_string(),
+            public_endpoint: "http://pub.local:9000".to_string(),
+            access_key: "dummy_access_key".to_string(),
+            secret_key: "dummy_secret_key".to_string(),
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            auto_create_bucket: false,
+        });
 
         let auth_user = auth::middleware::AuthUser {
             user_id: "user-456".to_string(),

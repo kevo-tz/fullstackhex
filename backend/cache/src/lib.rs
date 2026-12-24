@@ -4,7 +4,6 @@
 //! backed by Redis 8 via the fred crate.
 
 use fred::prelude::*;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 pub mod cache;
@@ -44,7 +43,7 @@ pub enum CacheError {
 pub struct RedisClient {
     client: Client,
     key_prefix: String,
-    pubsub_subscriber: OnceLock<pubsub::SharedSubscriber>,
+    subscriptions: pubsub::Subscriptions,
 }
 
 impl RedisClient {
@@ -55,7 +54,7 @@ impl RedisClient {
     ///
     /// Note: fred 10 maintains a bounded internal connection set per client;
     /// connection fan-out is avoided by sharing one `RedisClient` across the
-    /// process (e.g. the single pub/sub subscriber in [`pubsub::SharedSubscriber`]).
+    /// process; pub/sub adds one connection per subscribed channel.
     pub async fn from_env() -> Result<Self, CacheError> {
         let redis_url = std::env::var("REDIS_URL").map_err(|_| CacheError::NotConfigured)?;
 
@@ -86,7 +85,7 @@ impl RedisClient {
         Ok(Self {
             client,
             key_prefix,
-            pubsub_subscriber: OnceLock::new(),
+            subscriptions: Default::default(),
         })
     }
 
@@ -99,6 +98,7 @@ impl RedisClient {
             .with_connection_config(|c| {
                 c.connection_timeout = Duration::from_secs(5);
             })
+            .set_policy(ReconnectPolicy::new_exponential(0, 100, 30_000, 2))
             .build()
             .map_err(|e| CacheError::ConnectionFailed(e.to_string()))?;
 
@@ -110,7 +110,7 @@ impl RedisClient {
         Ok(Self {
             client,
             key_prefix: prefix.to_string(),
-            pubsub_subscriber: OnceLock::new(),
+            subscriptions: Default::default(),
         })
     }
 

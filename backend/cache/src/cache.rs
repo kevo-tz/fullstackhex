@@ -1,5 +1,6 @@
 //! Simple key-value cache with TTL support.
 
+use super::rate_limit::unix_epoch_ms;
 use super::{CacheError, RedisClient};
 use fred::interfaces::LuaInterface;
 use fred::prelude::*;
@@ -131,11 +132,50 @@ impl RedisClient {
         Ok(count)
     }
 
+    /// Reject every token issued to `user_id` before now (password reset,
+    /// account deletion). `ttl` must cover the longest-lived token.
+    pub async fn revoke_user_tokens(&self, user_id: &str, ttl: Duration) -> Result<(), CacheError> {
+        self.cache_set("user_revoked", user_id, &unix_epoch_ms(), ttl)
+            .await
+    }
+
+    /// When the user's tokens were last revoked (Unix ms), or `None`.
+    pub async fn user_tokens_revoked_at(&self, user_id: &str) -> Result<Option<u64>, CacheError> {
+        self.cache_get("user_revoked", user_id).await
+    }
+
+    /// Whether an access token was revoked: by its `jti` (logout), or because it
+    /// was issued (`iat`, Unix seconds) before the user's tokens were revoked.
+    ///
+    /// One MGET, so it costs the same as looking up the `jti` alone.
+    pub async fn access_token_revoked(
+        &self,
+        jti: &str,
+        user_id: &str,
+        iat: u64,
+    ) -> Result<bool, CacheError> {
+        let keys = vec![
+            self.make_key("blacklist", jti),
+            self.make_key("user_revoked", user_id),
+        ];
+        let values: Vec<Option<String>> = self
+            .client
+            .mget(keys)
+            .await
+            .map_err(CacheError::CommandFailed)?;
+        let blacklisted = matches!(values.first(), Some(Some(v)) if v == "true");
+        let revoked_at_ms = values
+            .get(1)
+            .and_then(Option::as_deref)
+            .and_then(|v| v.parse::<u64>().ok());
+        Ok(blacklisted || revoked_at_ms.is_some_and(|ms| iat < ms / 1000))
+    }
+
     /// Atomically read and delete a refresh token.
     ///
     /// Uses a Lua script to guarantee that concurrent refresh requests
     /// cannot both read the same token before it's deleted.
-    /// Returns the user_id if the token existed, None otherwise.
+    /// Returns the stored value if the token existed, None otherwise.
     pub async fn refresh_token_rotate(&self, token: &str) -> Result<Option<String>, CacheError> {
         let full_key = self.make_key("refresh", token);
 

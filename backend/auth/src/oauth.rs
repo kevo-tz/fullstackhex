@@ -10,6 +10,10 @@ use oauth2::{
     RedirectUrl, StandardRevocableToken, TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Longest wait for one call to an OAuth provider.
+const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
 
 type ConfiguredClient = oauth2::Client<
     BasicErrorResponse,
@@ -23,6 +27,19 @@ type ConfiguredClient = oauth2::Client<
     EndpointNotSet,
     EndpointSet,
 >;
+
+/// The callback URL registered with a provider.
+///
+/// `base` (`OAUTH_REDIRECT_URL`) is the common part, e.g.
+/// `http://localhost:8001/auth/oauth`; `/{provider}/callback` is appended.
+/// A base that already names the callback path is used as it is.
+pub fn callback_url(base: &str, provider: &OAuthProvider) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/callback") {
+        return base.to_string();
+    }
+    format!("{base}/{provider}/callback")
+}
 
 /// Supported OAuth providers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -100,6 +117,7 @@ impl OAuthService {
 
         let token_exchange_client = oauth2::reqwest::ClientBuilder::new()
             .redirect(oauth2::reqwest::redirect::Policy::none())
+            .timeout(PROVIDER_TIMEOUT)
             .build()
             .unwrap_or_else(|_| oauth2::reqwest::Client::new());
 
@@ -143,20 +161,17 @@ impl OAuthService {
     }
 
     /// Exchange an authorization code for an access token and fetch user info.
+    ///
+    /// `redirect_url` must be the one the login started with.
     pub async fn exchange_code(
         &self,
         provider: &OAuthProvider,
         code: &str,
+        redirect_url: &str,
     ) -> Result<OAuthUserInfo, ApiError> {
         let client = self.get_client(provider)?;
-
-        let token = client
-            .exchange_code(AuthorizationCode::new(code.to_string()))
-            .request_async(&self.token_exchange_client)
-            .await
-            .map_err(|e| ApiError::InternalError(format!("Token exchange failed: {e}")))?;
-
-        let access_token = token.access_token().secret();
+        let access_token =
+            &request_access_token(client, &self.token_exchange_client, code, redirect_url).await?;
 
         match provider {
             OAuthProvider::Google => fetch_google_user_info(access_token, &self.http_client).await,
@@ -176,12 +191,34 @@ impl OAuthService {
     }
 }
 
+/// Trade the authorization code for an access token.
+///
+/// RFC 6749 §4.1.3: a redirect_uri sent with the authorization request must be
+/// repeated here. Google refuses the exchange without it.
+async fn request_access_token(
+    client: &ConfiguredClient,
+    http_client: &oauth2::reqwest::Client,
+    code: &str,
+    redirect_url: &str,
+) -> Result<String, ApiError> {
+    let redirect_url = RedirectUrl::new(redirect_url.to_string())
+        .map_err(|e| ApiError::InternalError(format!("Invalid redirect URL: {e}")))?;
+    let token = client
+        .exchange_code(AuthorizationCode::new(code.to_string()))
+        .set_redirect_uri(std::borrow::Cow::Owned(redirect_url))
+        .request_async(http_client)
+        .await
+        .map_err(|e| ApiError::InternalError(format!("Token exchange failed: {e}")))?;
+    Ok(token.access_token().secret().clone())
+}
+
 async fn fetch_google_user_info(
     access_token: &str,
     http_client: &reqwest::Client,
 ) -> Result<OAuthUserInfo, ApiError> {
     let resp = http_client
         .get("https://www.googleapis.com/oauth2/v2/userinfo")
+        .timeout(PROVIDER_TIMEOUT)
         .header("Authorization", format!("Bearer {access_token}"))
         .send()
         .await
@@ -222,6 +259,7 @@ async fn fetch_github_user_info(
 ) -> Result<OAuthUserInfo, ApiError> {
     let resp = http_client
         .get("https://api.github.com/user")
+        .timeout(PROVIDER_TIMEOUT)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("User-Agent", "fullstackhex")
         .send()
@@ -268,6 +306,7 @@ async fn fetch_github_emails(
 ) -> Result<Vec<GitHubEmail>, ApiError> {
     let resp = match http_client
         .get("https://api.github.com/user/emails")
+        .timeout(PROVIDER_TIMEOUT)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("User-Agent", "fullstackhex")
         .send()
@@ -354,6 +393,67 @@ mod tests {
             primary,
             verified,
         }
+    }
+
+    #[test]
+    fn callback_url_is_built_from_the_base() {
+        let google = OAuthProvider::Google;
+        let expected = "http://localhost:8001/auth/oauth/google/callback";
+        assert_eq!(
+            callback_url("http://localhost:8001/auth/oauth", &google),
+            expected
+        );
+        assert_eq!(
+            callback_url("http://localhost:8001/auth/oauth/", &google),
+            expected
+        );
+        assert_eq!(callback_url(expected, &google), expected);
+    }
+
+    /// The token request must repeat the redirect_uri of the authorization request.
+    #[tokio::test]
+    async fn token_request_repeats_the_redirect_uri() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            // The form body is the last thing sent; "code=" is always in it.
+            while !String::from_utf8_lossy(&request).contains("code=c0de") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "connection closed early");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let body = r#"{"access_token":"tok","token_type":"bearer"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let client = BasicClient::new(ClientId::new("id".to_string()))
+            .set_client_secret(ClientSecret::new("secret".to_string()))
+            .set_auth_uri(AuthUrl::new("http://127.0.0.1/auth".to_string()).unwrap())
+            .set_token_uri(TokenUrl::new(token_url).unwrap());
+        let token = request_access_token(
+            &client,
+            &oauth2::reqwest::Client::new(),
+            "c0de",
+            "http://localhost:8001/auth/oauth/google/callback",
+        )
+        .await
+        .unwrap();
+        assert_eq!(token, "tok");
+        let request = server.await.unwrap();
+        assert!(
+            request.contains(
+                "redirect_uri=http%3A%2F%2Flocalhost%3A8001%2Fauth%2Foauth%2Fgoogle%2Fcallback"
+            ),
+            "{request}"
+        );
     }
 
     #[test]

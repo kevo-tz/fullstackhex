@@ -19,6 +19,8 @@ PHASE=""
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_SOURCE="$SCRIPT_DIR"
 TMP_REPO=""
+# Set once this run has created the project directory: only then may it be removed.
+CREATED=false
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -52,18 +54,8 @@ run_in() {
 }
 
 version_ge() {
-  local v1=$1 v2=$2
-  local IFS=.
-  set -- "$v1"
-  local a1=${1:-0} a2=${2:-0} a3=${3:-0}
-  set -- "$v2"
-  local b1=${1:-0} b2=${2:-0} b3=${3:-0}
-  [ "$a1" -gt "$b1" ] 2>/dev/null && return 0
-  [ "$a1" -lt "$b1" ] 2>/dev/null && return 1
-  [ "$a2" -gt "$b2" ] 2>/dev/null && return 0
-  [ "$a2" -lt "$b2" ] 2>/dev/null && return 1
-  [ "$a3" -ge "$b3" ] 2>/dev/null && return 0
-  return 1
+  # True if version $1 is at least $2. Ignores suffixes such as "-nightly".
+  [ "$(printf '%s\n' "${1%%[-+ ]*}" "$2" | sort -V | head -n 1)" = "$2" ]
 }
 
 check_tool() {
@@ -101,7 +93,7 @@ cleanup() {
     validate|scaffold)
       echo
       warn "Error during $PHASE phase. Cleaning up..."
-      if [ -n "$PROJECT_NAME" ] && [ -d "$PROJECT_NAME" ]; then
+      if [ "$CREATED" = true ] && [ -d "$PROJECT_NAME" ]; then
         rm -rf "$PROJECT_NAME"
         log "Removed $PROJECT_NAME"
       fi
@@ -146,8 +138,8 @@ validate() {
     error "Project name is required."
     exit 1
   fi
-  if [ -d "$PROJECT_NAME" ]; then
-    error "Target directory '$PROJECT_NAME' already exists."
+  if [ -e "$PROJECT_NAME" ]; then
+    error "'$PROJECT_NAME' already exists."
     exit 1
   fi
   if ! echo "$PROJECT_NAME" | grep -q '^[a-zA-Z0-9][a-zA-Z0-9_-]*$'; then
@@ -191,7 +183,8 @@ scaffold() {
   fi
 
   log "Creating $PROJECT_NAME..."
-  run mkdir -p "$PROJECT_NAME"
+  run mkdir "$PROJECT_NAME"
+  CREATED=true
 
   local rsync_excludes
   rsync_excludes=(--exclude=.git/ --exclude=target/ --exclude=node_modules/ --exclude=.venv/ --exclude=dist/ --exclude=.gitignore --exclude=.dockerignore)
@@ -215,7 +208,7 @@ scaffold() {
   done
 
   log "Resetting VERSION to 0.1.0.0..."
-  printf '0.1.0.0\n' > "$PROJECT_NAME/VERSION"
+  run_in "$PROJECT_NAME" sh -c "echo 0.1.0.0 > VERSION"
 
   ok "Scaffold complete."
 }
@@ -224,18 +217,17 @@ scaffold() {
 
 configure() {
   log "Generating .env..."
-  run_in "$PROJECT_NAME" mv .env.example .env
+  run_in "$PROJECT_NAME" cp .env.example .env
 
   log "Configuring backend/Cargo.toml (repository URL)..."
-  read -r -p "GitHub username (for repository URL) [kevo-tz]: " GITHUB_USER < "$READ_INPUT" || true
+  if [ "$DRY_RUN" = false ]; then
+    read -r -p "GitHub username (for repository URL) [kevo-tz]: " GITHUB_USER < "$READ_INPUT" || true
+  fi
   GITHUB_USER=${GITHUB_USER:-kevo-tz}
   run_in "$PROJECT_NAME" sed -i "s|https://github.com/kevo-tz/fullstackhex|https://github.com/${GITHUB_USER}/${PROJECT_NAME}|" backend/Cargo.toml
 
   log "Configuring frontend/package.json (name)..."
   run_in "$PROJECT_NAME" sed -i 's|"name": "frontend"|"name": "'"$PROJECT_NAME"'"|' frontend/package.json
-
-  log "Configuring py-api/pyproject.toml (name)..."
-  run_in "$PROJECT_NAME" sed -i 's|name = "py-api"|name = "'"$PROJECT_NAME"'"|' py-api/pyproject.toml
 
   log "Configuring compose files (container names, network names)..."
   for f in prod.yml dev.yml monitor.yml; do
@@ -245,10 +237,10 @@ configure() {
 
   log "Configuring scripts/config.sh (project paths)..."
   run_in "$PROJECT_NAME" sed -i "s|/tmp/fullstackhex-dev|/tmp/${PROJECT_NAME}-dev|g" scripts/config.sh
-  run_in "$PROJECT_NAME" sed -i "s|/tmp/fullstackhex-python.sock|/tmp/${PROJECT_NAME}-python.sock|g" scripts/config.sh
   run_in "$PROJECT_NAME" sed -i "s|-p fullstackhex-monitor|-p ${PROJECT_NAME}-monitor|g" scripts/config.sh
 
   log "Configuring .env (project-specific defaults)..."
+  run_in "$PROJECT_NAME" sed -i "s|/tmp/fullstackhex-python.sock|/tmp/${PROJECT_NAME}-python.sock|" .env
   run_in "$PROJECT_NAME" sed -i "s|JWT_ISSUER=fullstackhex|JWT_ISSUER=${PROJECT_NAME}|" .env
   run_in "$PROJECT_NAME" sed -i "s|RUSTFS_BUCKET=fullstackhex|RUSTFS_BUCKET=${PROJECT_NAME}|" .env
   run_in "$PROJECT_NAME" sed -i "s|/opt/fullstackhex|/opt/${PROJECT_NAME}|" .env
@@ -320,6 +312,10 @@ init_git() {
 }
 
 print_next_steps() {
+  if [ "$DRY_RUN" = true ]; then
+    ok "Dry run complete. Nothing was created."
+    return
+  fi
   echo
   echo -e "${BOLD}── Project Scaffolded: $PROJECT_NAME ──${NC}"
   echo
@@ -331,15 +327,15 @@ print_next_steps() {
   echo
   echo -e "${BOLD}Next steps:${NC}"
   echo "  cd $PROJECT_NAME"
-  echo "  docker compose -f compose/dev.yml up -d   # Start Docker services"
-  echo "  make dev                                  # Start everything (infra + apps)"
+  echo "  \$EDITOR .env    # Replace the CHANGE_ME values"
+  echo "  make dev        # Start everything (infra + apps)"
   echo
   echo "  Or run components individually:"
   echo "  cd $PROJECT_NAME/backend && cargo run -p api"
   echo "  cd $PROJECT_NAME/frontend && bun run dev"
   echo "  cd $PROJECT_NAME/py-api && uv run uvicorn app.main:app --uds /tmp/$PROJECT_NAME-python.sock"
   echo
-  echo "  See docs/ for detailed documentation."
+  echo "  Documentation: https://github.com/kevo-tz/fullstackhex/tree/main/docs"
   echo
 }
 

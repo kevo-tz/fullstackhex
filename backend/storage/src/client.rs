@@ -10,20 +10,32 @@ use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 
-// Multipart upload IDs are opaque and may contain `+`, `/` or `=` (AWS,
-// MinIO and R2 issue base64-like IDs). They are percent-encoded with the
-// RFC 3986 unreserved set, which is also what SigV4 expects in the canonical
-// query string; `url::Url::parse` keeps existing `%XX` escapes unchanged.
+// Object keys and multipart upload IDs are percent-encoded with the RFC 3986
+// unreserved set (upload IDs are opaque and may contain `+`, `/` or `=`). That is
+// what SigV4 expects in the canonical path and query string; `url::Url::parse`
+// keeps existing `%XX` escapes unchanged.
 
-/// Build a safe object URL from endpoint, bucket, and key.
+/// Build the URL of an object. `/` separates the key's segments; everything
+/// else outside the unreserved set is escaped, so that `?` and `#` in a key
+/// cannot end the path.
 fn build_object_url(endpoint: &str, bucket: &str, key: &str) -> Result<url::Url, url::ParseError> {
-    let base = url::Url::parse(endpoint)?;
-    let path = if key.is_empty() {
-        format!("/{}/", bucket)
-    } else {
-        format!("/{}/{}", bucket, key)
-    };
-    base.join(&path)
+    let path = key
+        .split('/')
+        .map(|segment| urlencoding::encode(segment))
+        .collect::<Vec<_>>()
+        .join("/");
+    let endpoint = endpoint.trim_end_matches('/');
+    url::Url::parse(&format!("{endpoint}/{bucket}/{path}"))
+}
+
+/// The error for a failed read of `key`: only a 404 means that it is missing.
+async fn read_error(key: &str, resp: reqwest::Response) -> ApiError {
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return ApiError::NotFound(format!("Object not found: {key}"));
+    }
+    let body = resp.text().await.unwrap_or_default();
+    ApiError::ServiceUnavailable(format!("Download failed: HTTP {status}: {body}"))
 }
 
 /// Information about an object in the bucket.
@@ -68,14 +80,123 @@ pub async fn upload(
     Ok(())
 }
 
+/// How long storage may neither take nor send data before a request fails.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A streaming upload body of known length.
+///
+/// reqwest's own `read_timeout` runs from the moment the request is sent until
+/// the answer arrives, so it would cut off every slow upload. This body notes
+/// each chunk that is taken, and [`UploadBody::send`] gives up only when
+/// nothing has moved for the idle timeout.
+pub struct UploadBody {
+    length: u64,
+    body: reqwest::Body,
+    moved: tokio::sync::watch::Receiver<()>,
+    idle_timeout: Duration,
+}
+
+impl UploadBody {
+    /// `length` must be the exact size of `stream`: S3 answers 411 without one.
+    pub fn new<S, E>(length: u64, stream: S) -> Self
+    where
+        S: futures_util::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
+    {
+        use futures_util::StreamExt;
+        let (tx, moved) = tokio::sync::watch::channel(());
+        // The sender lives in the stream, which reqwest drops at its end.
+        let stream = stream.inspect(move |_| {
+            tx.send_replace(());
+        });
+        Self {
+            length,
+            body: reqwest::Body::wrap_stream(stream),
+            moved,
+            idle_timeout: IDLE_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    /// Send `req` with this body; the error says why it was not accepted.
+    async fn send(self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        let Self {
+            length,
+            body,
+            mut moved,
+            idle_timeout,
+        } = self;
+        let response = req.header("Content-Length", length).body(body).send();
+        let stalled = async {
+            loop {
+                match tokio::time::timeout(idle_timeout, moved.changed()).await {
+                    Ok(Ok(())) => {}
+                    // All sent: the answer gets the same time.
+                    Ok(Err(_)) => return tokio::time::sleep(idle_timeout).await,
+                    Err(_) => return,
+                }
+            }
+        };
+        let response = tokio::select! {
+            response = response => response.map_err(|e| e.to_string())?,
+            () = stalled => return Err(format!("no progress for {idle_timeout:?}")),
+        };
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let reason = tokio::time::timeout(idle_timeout, response.text()).await;
+        let reason = reason.ok().and_then(Result::ok).unwrap_or_default();
+        Err(format!("HTTP {status}: {reason}"))
+    }
+}
+
+/// The body of a download, failing when storage sends nothing for `idle_timeout`.
+///
+/// Only time spent waiting for storage counts. reqwest's `read_timeout` also
+/// counts the time until the next chunk is asked for, so it cuts off a client
+/// that reads slowly.
+pub fn body_stream(
+    response: reqwest::Response,
+    idle_timeout: Duration,
+) -> impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static {
+    use futures_util::StreamExt;
+    use std::future::Future;
+    use std::task::{Poll, ready};
+
+    let mut body = Box::pin(response.bytes_stream());
+    // Runs from the first time that storage had nothing until it has something.
+    let mut silence = None;
+    futures_util::stream::poll_fn(move |cx| match body.poll_next_unpin(cx) {
+        Poll::Ready(chunk) => {
+            silence = None;
+            Poll::Ready(chunk.map(|c| c.map_err(std::io::Error::other)))
+        }
+        Poll::Pending => {
+            let timer = silence.get_or_insert_with(|| Box::pin(tokio::time::sleep(idle_timeout)));
+            ready!(timer.as_mut().poll(cx));
+            Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("storage sent nothing for {idle_timeout:?}"),
+            ))))
+        }
+    })
+}
+
 /// Upload a file to the storage bucket with a streaming body.
 /// Uses `UNSIGNED-PAYLOAD` to avoid buffering the entire payload for SigV4.
+/// `client` must not have a read or total timeout, see [`UploadBody`].
 pub async fn upload_streaming(
     client: &reqwest::Client,
     config: &super::StorageConfig,
     key: &str,
     content_type: &str,
-    body: reqwest::Body,
+    body: UploadBody,
 ) -> Result<(), ApiError> {
     let url = build_object_url(&config.endpoint, &config.bucket, key)
         .map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
@@ -83,23 +204,14 @@ pub async fn upload_streaming(
     let signed = sign_request_unsigned(config, "PUT", &url_str, content_type)?;
     let req = client
         .put(url.as_str())
-        .body(body)
         .header("Content-Type", content_type)
         .header("Host", &signed.host)
         .header("X-Amz-Date", &signed.amz_date)
         .header("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
         .header("Authorization", &signed.authorization);
-    let resp = req
-        .send()
+    body.send(req)
         .await
         .map_err(|e| ApiError::ServiceUnavailable(format!("Upload failed: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body_text = resp.text().await.unwrap_or_default();
-        return Err(ApiError::ServiceUnavailable(format!(
-            "Upload failed: HTTP {status}: {body_text}"
-        )));
-    }
     Ok(())
 }
 
@@ -125,7 +237,7 @@ pub async fn download(
         .await
         .map_err(|e| ApiError::ServiceUnavailable(format!("Download failed: {e}")))?;
     if !resp.status().is_success() {
-        return Err(ApiError::NotFound(format!("Object not found: {key}")));
+        return Err(read_error(key, resp).await);
     }
     // Guard against unbounded download sizes (100 MB limit)
     const MAX_DOWNLOAD_SIZE: usize = 100 * 1024 * 1024;
@@ -142,7 +254,7 @@ pub async fn download(
 }
 
 /// Download a file from the storage bucket, returning a streaming response.
-/// The caller is responsible for reading the body before the response lifetime ends.
+/// Read its body through [`body_stream`], and give `client` no read timeout.
 pub async fn download_streaming(
     client: &reqwest::Client,
     config: &super::StorageConfig,
@@ -152,17 +264,23 @@ pub async fn download_streaming(
         .map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
     let url_str = url.to_string();
     let signed = sign_request_unsigned(config, "GET", &url_str, "")?;
-    let resp = client
+    let request = client
         .get(url.as_str())
         .header("Host", &signed.host)
         .header("X-Amz-Date", &signed.amz_date)
         .header("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
         .header("Authorization", &signed.authorization)
-        .send()
+        .send();
+    let unavailable = |e: String| ApiError::ServiceUnavailable(format!("Download failed: {e}"));
+    let silent = |_| unavailable(format!("no answer for {IDLE_TIMEOUT:?}"));
+    let resp = tokio::time::timeout(IDLE_TIMEOUT, request)
         .await
-        .map_err(|e| ApiError::ServiceUnavailable(format!("Download failed: {e}")))?;
+        .map_err(silent)?
+        .map_err(|e| unavailable(e.to_string()))?;
     if !resp.status().is_success() {
-        return Err(ApiError::NotFound(format!("Object not found: {key}")));
+        return Err(tokio::time::timeout(IDLE_TIMEOUT, read_error(key, resp))
+            .await
+            .unwrap_or_else(silent));
     }
     // Guard against unbounded downloads: reject streaming downloads
     // larger than 500MB to prevent proxy memory exhaustion.
@@ -209,7 +327,10 @@ pub async fn delete(
     Ok(())
 }
 
-/// List objects with an optional prefix.
+/// Pages of 1000 objects that [`list`] fetches before it gives up.
+const MAX_LIST_PAGES: usize = 100;
+
+/// List all objects whose key starts with `prefix`.
 pub async fn list(
     client: &reqwest::Client,
     config: &super::StorageConfig,
@@ -217,40 +338,101 @@ pub async fn list(
 ) -> Result<Vec<ObjectInfo>, ApiError> {
     let base = build_object_url(&config.endpoint, &config.bucket, "")
         .map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
-    let mut url = base;
-    url.query_pairs_mut()
-        .append_pair("list-type", "2")
-        .append_pair("prefix", prefix);
-    let url_str = url.to_string();
-    let signed = sign_request(config, "GET", &url_str, "", &[])?;
-    let req = client
-        .get(&url_str)
-        .header("Host", &signed.host)
-        .header("X-Amz-Date", &signed.amz_date)
-        .header("X-Amz-Content-Sha256", &signed.payload_hash)
-        .header("Authorization", &signed.authorization);
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ApiError::ServiceUnavailable(format!("List failed: {e}")))?;
-
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| ApiError::InternalError(format!("Failed to read response: {e}")))?;
-
-    // Quick XML parse - just extract keys for now
     let mut objects = Vec::new();
-    for cap in body.split("<Key>").skip(1) {
-        let key = cap.split("</Key>").next().unwrap_or("");
-        objects.push(ObjectInfo {
-            key: key.to_string(),
-            size: 0,
-            last_modified: String::new(),
-        });
+    let mut continuation: Option<String> = None;
+    for _ in 0..MAX_LIST_PAGES {
+        // SigV4 wants the parameters sorted by name.
+        let mut query = String::new();
+        if let Some(token) = &continuation {
+            query = format!("continuation-token={}&", urlencoding::encode(token));
+        }
+        let url_str = format!(
+            "{base}?{query}list-type=2&prefix={}",
+            urlencoding::encode(prefix)
+        );
+        let signed = sign_request(config, "GET", &url_str, "", &[])?;
+        let resp = client
+            .get(&url_str)
+            .header("Host", &signed.host)
+            .header("X-Amz-Date", &signed.amz_date)
+            .header("X-Amz-Content-Sha256", &signed.payload_hash)
+            .header("Authorization", &signed.authorization)
+            .send()
+            .await
+            .map_err(|e| ApiError::ServiceUnavailable(format!("List failed: {e}")))?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| ApiError::ServiceUnavailable(format!("List failed: {e}")))?;
+        if !status.is_success() {
+            return Err(ApiError::ServiceUnavailable(format!(
+                "List failed: HTTP {status}: {body}"
+            )));
+        }
+
+        continuation = parse_list_page(&body, &mut objects)?;
+        if continuation.is_none() {
+            return Ok(objects);
+        }
     }
-    Ok(objects)
+    Err(ApiError::ServiceUnavailable(format!(
+        "List failed: more than {MAX_LIST_PAGES} pages; use a longer prefix"
+    )))
 }
+
+/// Add one `ListObjectsV2` response to `objects`; returns the token of the next
+/// page, if there is one.
+fn parse_list_page(xml: &str, objects: &mut Vec<ObjectInfo>) -> Result<Option<String>, ApiError> {
+    use quick_xml::events::Event;
+    let bad_xml = |e: String| ApiError::ServiceUnavailable(format!("List failed: bad XML: {e}"));
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut truncated = false;
+    let mut next_token = None;
+    loop {
+        let start = match reader.read_event().map_err(|e| bad_xml(e.to_string()))? {
+            Event::Start(start) => start,
+            Event::Eof => break,
+            _ => continue,
+        };
+        let name = start.name();
+        let field = name.as_ref().to_string();
+        if field == "Contents" {
+            objects.push(ObjectInfo {
+                key: String::new(),
+                size: 0,
+                last_modified: String::new(),
+            });
+            continue;
+        }
+        if !matches!(
+            field.as_str(),
+            "Key" | "Size" | "LastModified" | "IsTruncated" | "NextContinuationToken"
+        ) {
+            continue;
+        }
+        let raw = reader
+            .read_text(name)
+            .map_err(|e| bad_xml(e.to_string()))?
+            .into_inner();
+        let text = quick_xml::escape::unescape(&raw)
+            .map_err(|e| bad_xml(e.to_string()))?
+            .into_owned();
+        match (field.as_str(), objects.last_mut()) {
+            ("IsTruncated", _) => truncated = text == "true",
+            ("NextContinuationToken", _) => next_token = Some(text),
+            ("Key", Some(object)) => object.key = text,
+            ("Size", Some(object)) => object.size = text.parse().unwrap_or(0),
+            ("LastModified", Some(object)) => object.last_modified = text,
+            _ => {}
+        }
+    }
+    Ok(next_token.filter(|_| truncated))
+}
+
+/// Longest lifetime SigV4 allows for a presigned URL: 7 days.
+pub const MAX_PRESIGN_EXPIRY: Duration = Duration::from_secs(604_800);
 
 /// Generate an AWS SigV4 presigned URL scoped to a specific method and expiry.
 ///
@@ -266,7 +448,11 @@ pub fn presigned_url(
     let url = build_object_url(&config.public_endpoint, &config.bucket, key)
         .map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
 
-    let host = url.host_str().unwrap_or("localhost").to_string();
+    // The signature covers the Host header, which carries a non-default port.
+    let mut host = url.host_str().unwrap_or("localhost").to_string();
+    if let Some(port) = url.port() {
+        host = format!("{host}:{port}");
+    }
     let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let date_stamp = amz_date[..8].to_string();
     let expires = expiry.as_secs();
@@ -278,7 +464,10 @@ pub fn presigned_url(
     // Canonical query string (sorted alphabetically, Signature appended at the end)
     let mut query_params = [
         ("X-Amz-Algorithm", algorithm.to_string()),
-        ("X-Amz-Credential", credential.replace('/', "%2F")),
+        (
+            "X-Amz-Credential",
+            urlencoding::encode(&credential).into_owned(),
+        ),
         ("X-Amz-Date", amz_date.clone()),
         ("X-Amz-Expires", expires.to_string()),
         ("X-Amz-SignedHeaders", "host".to_string()),
@@ -479,14 +668,15 @@ pub async fn upload_part(
 ///
 /// Uses `UNSIGNED-PAYLOAD` so the full part isn't buffered for SigV4 hashing.
 /// Prefer this over [`upload_part`] for large parts; part size is set by the
-/// client and only the final part may be smaller than 5 MB.
+/// client and only the final part may be smaller than 5 MB. `client` must not
+/// have a read or total timeout, see [`UploadBody`].
 pub async fn upload_part_streaming(
     client: &reqwest::Client,
     config: &super::StorageConfig,
     key: &str,
     upload_id: &str,
     part_number: u32,
-    body: reqwest::Body,
+    body: UploadBody,
 ) -> Result<PartInfo, ApiError> {
     let base = build_object_url(&config.endpoint, &config.bucket, key)
         .map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
@@ -498,24 +688,16 @@ pub async fn upload_part_streaming(
     );
     let signed = sign_request_unsigned(config, "PUT", &url_str, "")?;
 
-    let resp = client
+    let req = client
         .put(&url_str)
-        .body(body)
         .header("Host", &signed.host)
         .header("X-Amz-Date", &signed.amz_date)
         .header("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
-        .header("Authorization", &signed.authorization)
-        .send()
+        .header("Authorization", &signed.authorization);
+    let resp = body
+        .send(req)
         .await
         .map_err(|e| ApiError::ServiceUnavailable(format!("Part upload failed: {e}")))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(ApiError::ServiceUnavailable(format!(
-            "Part upload failed: HTTP {status}: {body}"
-        )));
-    }
 
     let etag = resp
         .headers()
@@ -528,9 +710,12 @@ pub async fn upload_part_streaming(
     Ok(PartInfo { part_number, etag })
 }
 
-/// Build the XML body for completing a multipart upload.
+/// Build the XML body for completing a multipart upload. S3 requires the parts
+/// in ascending order.
 fn build_complete_multipart_xml(parts: &[PartInfo]) -> String {
     use quick_xml::escape::escape;
+    let mut parts: Vec<&PartInfo> = parts.iter().collect();
+    parts.sort_by_key(|p| p.part_number);
     let mut xml =
         String::from("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
     for p in parts {
@@ -544,7 +729,11 @@ fn build_complete_multipart_xml(parts: &[PartInfo]) -> String {
     xml
 }
 
+/// How long storage may take to assemble the parts of a multipart upload.
+const COMPLETE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Complete a multipart upload by providing all parts with their ETags.
+/// Give `client` no read timeout: storage may be silent while it assembles them.
 pub async fn complete_multipart_upload(
     client: &reqwest::Client,
     config: &super::StorageConfig,
@@ -562,7 +751,8 @@ pub async fn complete_multipart_upload(
 
     let resp = client
         .post(&url_str)
-        .body(xml.clone())
+        .timeout(COMPLETE_TIMEOUT)
+        .body(xml)
         .header("Content-Type", "application/xml")
         .header("Host", &signed.host)
         .header("X-Amz-Date", &signed.amz_date)
@@ -577,6 +767,18 @@ pub async fn complete_multipart_upload(
         let body = resp.text().await.unwrap_or_default();
         return Err(ApiError::ServiceUnavailable(format!(
             "Multipart complete failed: HTTP {status}: {body}"
+        )));
+    }
+
+    // Assembling can take long, so S3 may send the 200 before it knows the
+    // outcome; a failure is then an <Error> document in the body.
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| ApiError::ServiceUnavailable(format!("Multipart complete failed: {e}")))?;
+    if body.contains("<Error>") {
+        return Err(ApiError::ServiceUnavailable(format!(
+            "Multipart complete failed: {body}"
         )));
     }
 
@@ -666,7 +868,7 @@ fn sign_request_inner(
         url::Url::parse(url).map_err(|e| ApiError::InternalError(format!("Invalid URL: {e}")))?;
     let host = parsed.host_str().unwrap_or("localhost").to_string();
     let uri = parsed.path();
-    let query = parsed.query().unwrap_or("");
+    let query = canonical_query(parsed.query().unwrap_or(""));
 
     let mut headers = vec![
         ("host".to_string(), host.clone()),
@@ -728,6 +930,21 @@ fn sign_request_inner(
         payload_hash,
         authorization,
     })
+}
+
+/// The SigV4 canonical form of an already encoded query string: sorted, and with
+/// `=` after a parameter that has no value (`?uploads`).
+fn canonical_query(query: &str) -> String {
+    let mut params: Vec<String> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.contains('=') {
+            true => p.to_string(),
+            false => format!("{p}="),
+        })
+        .collect();
+    params.sort_unstable();
+    params.join("&")
 }
 
 /// Compute SHA256 hash of a byte slice, returned as hex.
@@ -904,6 +1121,16 @@ mod tests {
         assert_eq!(hex(&[0x00, 0x01, 0xff]), "0001ff");
     }
 
+    #[test]
+    fn canonical_query_sorts_and_completes_parameters() {
+        assert_eq!(canonical_query(""), "");
+        assert_eq!(canonical_query("uploads"), "uploads=");
+        assert_eq!(
+            canonical_query("uploadId=x%2B&partNumber=2"),
+            "partNumber=2&uploadId=x%2B"
+        );
+    }
+
     // ── build_object_url tests ──────────────────────────────────────────
 
     #[test]
@@ -934,6 +1161,92 @@ mod tests {
     fn build_object_url_trailing_slash_on_endpoint() {
         let url = build_object_url("http://localhost:9000/", "bucket", "file.txt").unwrap();
         assert_eq!(url.to_string(), "http://localhost:9000/bucket/file.txt");
+    }
+
+    #[test]
+    fn build_object_url_escapes_everything_but_slashes() {
+        let url = build_object_url("http://localhost:9000", "bucket", "a b/c?d#e+f%41").unwrap();
+        assert_eq!(url.path(), "/bucket/a%20b/c%3Fd%23e%2Bf%2541");
+        assert_eq!((url.query(), url.fragment()), (None, None));
+    }
+
+    // ── List tests ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_follows_every_page() {
+        use wiremock::matchers::{method, query_param, query_param_is_missing};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let mut config = test_config();
+        config.endpoint = server.uri();
+        let page = |key: &str, tail: &str| {
+            let xml = format!(
+                "<ListBucketResult><Contents><Key>{key}</Key><Size>42</Size>\
+                 <LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents>{tail}\
+                 </ListBucketResult>"
+            );
+            ResponseTemplate::new(200).set_body_raw(xml, "application/xml")
+        };
+        Mock::given(method("GET"))
+            .and(query_param("prefix", "a b"))
+            .and(query_param_is_missing("continuation-token"))
+            .respond_with(page(
+                "a b &amp; c",
+                "<IsTruncated>true</IsTruncated><NextContinuationToken>t+/=</NextContinuationToken>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("continuation-token", "t+/="))
+            .respond_with(page("second", "<IsTruncated>false</IsTruncated>"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let objects = list(&reqwest::Client::new(), &config, "a b").await.unwrap();
+        let keys: Vec<_> = objects.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(keys, ["a b & c", "second"]);
+        assert_eq!(objects[0].size, 42);
+        assert_eq!(objects[0].last_modified, "2026-01-02T03:04:05.000Z");
+    }
+
+    /// Answer every request with `status` and `body`.
+    async fn always(status: u16, body: &str) -> (wiremock::MockServer, crate::StorageConfig) {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body))
+            .mount(&server)
+            .await;
+        let mut config = test_config();
+        config.endpoint = server.uri();
+        (server, config)
+    }
+
+    #[tokio::test]
+    async fn storage_failures_are_not_reported_as_missing_or_empty() {
+        let (_server, config) = always(403, "<Error><Code>AccessDenied</Code></Error>").await;
+        let client = reqwest::Client::new();
+        let unavailable = |e: ApiError| matches!(e, ApiError::ServiceUnavailable(_));
+        assert!(unavailable(list(&client, &config, "").await.unwrap_err()));
+        assert!(unavailable(
+            download_streaming(&client, &config, "k").await.unwrap_err()
+        ));
+
+        let (_server, config) = always(404, "").await;
+        assert!(matches!(
+            download_streaming(&client, &config, "k").await,
+            Err(ApiError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn complete_notices_an_error_sent_with_status_200() {
+        let (_server, config) = always(200, "<Error><Code>InternalError</Code></Error>").await;
+        let client = reqwest::Client::new();
+        let result = complete_multipart_upload(&client, &config, "k", "id", &[]).await;
+        assert!(matches!(result, Err(ApiError::ServiceUnavailable(_))));
     }
 
     // ── Multipart XML body tests ────────────────────────────────────────
@@ -1169,7 +1482,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let body = reqwest::Body::from("streamed part data".to_string());
+        let body = chunks(&["streamed ", "part data"]);
         let part = upload_part_streaming(&client, &config, "big-file.dat", "uid-stream", 1, body)
             .await
             .expect("streamed part upload failed");
@@ -1200,7 +1513,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let body = reqwest::Body::from("streamed part data".to_string());
+        let body = chunks(&["streamed ", "part data"]);
         let result =
             upload_part_streaming(&client, &config, "big-file.dat", "uid-stream-err", 1, body)
                 .await;
@@ -1392,6 +1705,107 @@ mod tests {
         assert!(result.is_err());
     }
 
+    fn chunks(parts: &'static [&'static str]) -> UploadBody {
+        let length = parts.iter().map(|p| p.len() as u64).sum();
+        let parts = parts
+            .iter()
+            .map(|p| Ok::<_, std::io::Error>(bytes::Bytes::from_static(p.as_bytes())));
+        UploadBody::new(length, futures_util::stream::iter(parts))
+    }
+
+    /// `count` chunks of one byte, each after `pause`.
+    fn slow(count: u64, pause: Duration) -> UploadBody {
+        let stream = futures_util::stream::unfold(0, move |sent| async move {
+            if sent == count {
+                return None;
+            }
+            tokio::time::sleep(pause).await;
+            let chunk = Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"x"));
+            Some((chunk, sent + 1))
+        });
+        UploadBody::new(count, stream).idle_timeout(Duration::from_millis(500))
+    }
+
+    #[tokio::test]
+    async fn only_a_stalled_upload_times_out() {
+        let (_server, config) = always(200, "").await;
+        let client = reqwest::Client::new();
+
+        // Takes twice the idle timeout, but keeps moving.
+        let steady = slow(10, Duration::from_millis(100));
+        let result = upload_streaming(&client, &config, "k", "text/plain", steady).await;
+        assert!(result.is_ok(), "{result:?}");
+        let steady = slow(10, Duration::from_millis(100));
+        let result = upload_part_streaming(&client, &config, "k", "id", 1, steady).await;
+        assert!(result.is_ok(), "{result:?}");
+
+        let stalled = slow(2, Duration::from_secs(60));
+        let result = upload_streaming(&client, &config, "k", "text/plain", stalled).await;
+        assert!(
+            matches!(&result, Err(ApiError::ServiceUnavailable(e)) if e.contains("no progress")),
+            "{result:?}"
+        );
+    }
+
+    /// Serves one download: 4 MB announced, `sent` bytes of it sent, then silence.
+    async fn serve_4mb(sent: usize) -> crate::StorageConfig {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = test_config();
+        config.endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await;
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 4 << 20);
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&vec![b'x'; sent]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        config
+    }
+
+    #[tokio::test]
+    async fn a_client_that_reads_slowly_gets_the_whole_download() {
+        use futures_util::StreamExt;
+        let config = serve_4mb(4 << 20).await;
+        let resp = download_streaming(&reqwest::Client::new(), &config, "k").await;
+        let mut body = Box::pin(body_stream(resp.unwrap(), Duration::from_millis(300)));
+        let mut got = body.next().await.unwrap().unwrap().len();
+        // Longer than the idle timeout, but it is the client that waits.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        while let Some(chunk) = body.next().await {
+            got += chunk.unwrap().len();
+        }
+        assert_eq!(got, 4 << 20);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_stalls_times_out() {
+        use futures_util::StreamExt;
+        let config = serve_4mb(1000).await;
+        let resp = download_streaming(&reqwest::Client::new(), &config, "k").await;
+        let body = body_stream(resp.unwrap(), Duration::from_millis(300));
+        let chunks =
+            tokio::time::timeout(Duration::from_secs(10), body.take(100).collect::<Vec<_>>());
+        let first_error = chunks.await.unwrap().into_iter().find_map(Result::err);
+        assert_eq!(first_error.unwrap().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_gets_no_answer_times_out() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let mut config = test_config();
+        config.endpoint = server.uri();
+        let body = chunks(&["all of it"]).idle_timeout(Duration::from_millis(300));
+        let client = reqwest::Client::new();
+        let result = upload_streaming(&client, &config, "k", "text/plain", body).await;
+        assert!(result.is_err());
+    }
+
     #[tokio::test]
     async fn upload_streaming_success() {
         use wiremock::matchers::{method, path};
@@ -1409,7 +1823,7 @@ mod tests {
             .await;
 
         let client = reqwest::Client::new();
-        let body = reqwest::Body::from("streaming data");
+        let body = chunks(&["streaming data"]);
         let result = upload_streaming(
             &client,
             &config,

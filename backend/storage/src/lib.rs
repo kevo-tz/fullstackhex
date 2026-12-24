@@ -24,7 +24,10 @@ pub struct StorageConfig {
 impl StorageConfig {
     /// Load storage config from environment variables.
     pub fn from_env() -> Option<Self> {
-        let endpoint = std::env::var("RUSTFS_ENDPOINT").ok()?;
+        let endpoint = std::env::var("RUSTFS_ENDPOINT")
+            .ok()
+            .map(|v| v.trim_end_matches('/').to_string())
+            .filter(|v| !v.is_empty())?;
         let access_key = std::env::var("RUSTFS_ACCESS_KEY").ok()?;
         let secret_key = std::env::var("RUSTFS_SECRET_KEY").ok()?;
 
@@ -37,7 +40,9 @@ impl StorageConfig {
 
         Some(Self {
             public_endpoint: std::env::var("RUSTFS_PUBLIC_ENDPOINT")
-                .unwrap_or_else(|_| endpoint.clone()),
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| endpoint.clone()),
             bucket: std::env::var("RUSTFS_BUCKET").unwrap_or_else(|_| "fullstackhex".to_string()),
             region: std::env::var("RUSTFS_REGION").unwrap_or_else(|_| "us-east-1".to_string()),
             auto_create_bucket: std::env::var("RUSTFS_AUTO_CREATE_BUCKET")

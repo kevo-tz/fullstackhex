@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Logout ends every credential the browser held**: the refresh token and the cookie session are revoked too. Before, a copied refresh token kept working after logout. It also works after the access token has expired, with the refresh token alone.
+- **Password reset and account deletion revoke all tokens** of the user, including refresh tokens (`user_revoked:{user_id}`).
+- **OAuth login is bound to the browser that started it** with an `oauth_state` cookie, so an attacker cannot sign a victim into the attacker's account.
+- **`/api/metrics` is no longer public** through nginx.
+- **Error answers do not repeat Redis, database or storage error texts**: the reason is logged, the client gets only what failed.
+- **`compose/nginx/certs/` and `certbot-data/` are ignored by Git**, so private keys cannot be committed by accident.
+- **Backups are readable for their owner only.**
 - **Multipart storage routes validate the key and upload ID**: `PUT /storage/multipart/{key}/{upload_id}/part/{n}`, `.../complete` and `DELETE /storage/multipart/{key}/{upload_id}` now apply the same path-traversal check as the other storage routes. Previously a `..` key escaped the `users/{id}/` prefix once the S3 URL was built. The upload ID is rejected if it carries `&`, `#`, `?`, `%`, whitespace or control characters, which would change the signed S3 query. `GET /storage?prefix=` validates the prefix too.
 
 - **OAuth requires a verified email**: the OAuth callback signs into the account that owns the provider email, but it accepted unverified addresses. A GitHub user could set someone else's address as an unverified primary email and sign into that account. Google logins now require `verified_email`. GitHub logins use the public profile email only if `/user/emails` lists it as verified, otherwise the verified primary, and are rejected with 401 when there is neither.
@@ -19,12 +26,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **WebSocket same-origin by default**: without `ALLOWED_ORIGIN`, a handshake with an `Origin` header must match the `Host` it reached. `.env.example` sets `ALLOWED_ORIGIN=http://localhost:4321` for the Vite dev proxy. nginx now forwards `Host $http_host` on `/api/` so non-default HTTPS ports still match, and `compose/prod.yml` passes `ALLOWED_ORIGIN` through.
 
 ### Fixed
+- **Browser logins ended after 15 minutes**: pages now refresh an expired login once and repeat the request. The refresh request itself was answered with 400 (JSON content type, empty body).
+- **All storage uploads failed on RustFS** with 411 (no `Content-Length`), presigned URLs with 403, and multipart uploads could not be completed. Keys with special characters, listing and paging work too.
+- **Pub/sub subscribers received the messages of every channel** and stopped for good after a burst or a lost connection.
+- **Maintenance mode and request metrics missed `/auth`, `/storage` and `/notes`.**
+- **`install.sh` deleted an existing folder** with the name of the new project. It also accepted every tool version, and `--dry-run` crashed.
+- **`scripts/restore.sh` did not restore Redis**: Redis overwrote the copied dump. A failing PostgreSQL restore left half a database; it is now one transaction. A damaged dump leaves the current Redis data in place. `backup.sh` and `restore.sh` were not executable.
+- **`make down` stopped every `uvicorn`, `astro dev` and `bun run dev` on the machine**, also those of other projects.
+- **The sidecar socket from `.env` was ignored by `make dev`**, and a password with a quote broke the password sync.
+- **Production compose stack**: the backend lacked most of its settings (auth, storage, proxy trust), the frontend health check called a missing `wget`, uploads over 1 MB were refused, assets came without security headers, and renewed certificates were never used.
+- **RustFS ignored `RUSTFS_CORS_ORIGINS` in production** (wrong variable name).
+- **A slow first start of PostgreSQL** made `make dev` give up.
+- **Notes**: too long titles count characters, not bytes, and a NUL character is answered with 422 instead of 500. Error messages from the API are shown.
+- **py-api** keeps its Redis client when Redis is down at startup, and `/metrics` covers all workers.
+- **Docs**: production commands name `--env-file .env`; secret rotation recreates containers, as `restart` keeps the old values.
 - **First-time OAuth sign-up failed with 500**: the OAuth upsert bound the new user id as `text` into the `uuid` column (`column "id" is of type uuid but expression is of type text`), so every new Google/GitHub user got a 500. The id is now cast with `$1::uuid`; a real-DB test covers the query.
 - **Sidecar HMAC with non-ASCII names**: py-api rebuilt the signed payload with `ensure_ascii=True` from latin-1-decoded headers, so every sidecar call for a user named e.g. "José" failed with 401. It now matches the Rust payload byte for byte, pinned by a shared test vector on both sides.
 - **WebSocket per-user slot leak**: the per-user connection count was taken at validation but released only inside the socket task, so upgrades that never completed leaked a slot until the user hit the limit. The slot is now released when the permit is dropped.
 - **Multipart upload IDs are percent-encoded** in the S3 query string, so IDs containing `+`, `/` or `=` sign and route correctly.
 
 ### Changed
+- **Frontend image** is half the size (1.32 GB to 635 MB): no development packages, no second copy of all files.
+- **Docker builds no longer send `target/` and `node_modules/`** of subfolders to Docker.
+- **Three redundant indexes dropped** (migration 004): inserting notes is about 12 % faster.
+- **`GET /storage` returns keys without the internal `users/{id}/` prefix**, `expiry_secs` must be 1 to 604800, and uploads over 10 MB get 413.
 - **CI workflow shellcheck warnings** (unused loop variables, an unused `resp`, an unquoted `$(git ls-files)`) fixed; actionlint is clean.
 - **Integration tests fail instead of skipping in CI**: with `REQUIRE_SERVICES` set (CI sets it), a test whose Postgres or Redis is unreachable fails rather than printing `SKIP` and passing.
 - **No Redis blacklist lookup for cookie sessions**: cookie-authenticated requests carry no JWT ID, so the per-request `blacklist:` lookup with an empty key is skipped.

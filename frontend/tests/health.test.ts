@@ -185,6 +185,31 @@ describe("aggregateHealth", () => {
       expect(calls.length).toBe(0);
     });
 
+    test("a failing check keeps backing off and stops after the last attempt", () => {
+      vi.useFakeTimers();
+      try {
+        const at: number[] = [];
+        const start = Date.now();
+        const onGiveUp = vi.fn();
+        // The dashboard asks for a retry each time a check fails.
+        const ctrl = createRetryController(
+          () => {
+            at.push(Date.now() - start);
+            setTimeout(() => ctrl.ensure(), 1);
+          },
+          30000,
+          1000,
+          { maxAttempts: 4, onGiveUp },
+        );
+        ctrl.ensure();
+        vi.advanceTimersByTime(600_000);
+        expect(at).toEqual([1000, 3000, 7000, 15000]);
+        expect(onGiveUp).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     test("createRetryController reset clears and restarts delay", async () => {
       const calls: number[] = [];
       const ctrl = createRetryController(

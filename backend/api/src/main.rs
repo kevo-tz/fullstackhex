@@ -2,9 +2,8 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = dotenvy::dotenv() {
-        tracing::warn!(error = %e, "failed to load .env file — continuing with existing environment");
-    }
+    // Loaded first, because it may set RUST_LOG; reported once logging works.
+    let dotenv = dotenvy::dotenv();
 
     tracing_subscriber::fmt()
         .json()
@@ -15,6 +14,10 @@ async fn main() {
         .with_target(true)
         .with_current_span(false)
         .init();
+
+    if let Err(e) = dotenv {
+        tracing::warn!(error = %e, "failed to load .env file — continuing with existing environment");
+    }
 
     let prometheus_handle = api::metrics::init_metrics_recorder();
     let (app, state) = api::router(prometheus_handle).await.unwrap_or_else(|e| {

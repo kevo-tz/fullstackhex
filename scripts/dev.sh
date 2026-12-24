@@ -3,14 +3,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/config.sh"
+load_env
 
 REPO_ROOT="$(get_repo_root)"
 export REPO_ROOT
 cd "$REPO_ROOT"
-
-load_env
-# Re-evaluate PYTHON_SOCK now that .env loaded PYTHON_SIDECAR_SOCKET
-PYTHON_SOCK="${PYTHON_SOCK:-${PYTHON_SIDECAR_SOCKET:-/tmp/fullstackhex-python.sock}}"
 
 WATCH_MODE=false
 if [ "${1:-}" = "--watch" ]; then
@@ -83,18 +80,20 @@ $COMPOSE_DEV up -d
 
 log_info "Waiting for PostgreSQL (up to $((POSTGRES_RETRIES * POSTGRES_POLL_INTERVAL))s)..."
 for _ in $(seq 1 "$POSTGRES_RETRIES"); do
-    if docker compose -f compose/dev.yml exec -T postgres pg_isready -U app_user 2>/dev/null; then
+    if $COMPOSE_DEV exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" 2>/dev/null; then
         log_success "PostgreSQL ready"
         break
     fi
     sleep "$POSTGRES_POLL_INTERVAL"
 done
 
-COMPOSE_NO_ENV="docker compose -f compose/dev.yml"
-
 log_info "Ensuring PostgreSQL password matches .env..."
-$COMPOSE_NO_ENV exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-    -c "ALTER USER \"$POSTGRES_USER\" PASSWORD '$POSTGRES_PASSWORD'" 2>/dev/null || {
+# psql does the quoting, so the password may contain any character.
+$COMPOSE_DEV exec -T -e NEW_PASSWORD="$POSTGRES_PASSWORD" postgres \
+    psql -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 <<'SQL' || {
+\getenv password NEW_PASSWORD
+ALTER USER CURRENT_USER PASSWORD :'password';
+SQL
     log_error "PostgreSQL password sync failed — auth will fail on API calls"
     exit 1
 }

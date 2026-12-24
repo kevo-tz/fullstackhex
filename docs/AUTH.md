@@ -126,7 +126,7 @@ Sessions are stored in Redis with configurable TTL. Session cookies are `HttpOnl
 
 Logout destroys the Redis session, deletes the refresh token, blacklists the JTI of the access tokens, and clears the cookies.
 
-A password reset or account deletion records the time in `user_revoked:{user_id}`. Every token of a login made before that time is refused. A token carries the time of its login in milliseconds (`auth_ms`), and a refresh passes that time on, so a login or refresh that runs at the same moment as the reset does not survive it.
+A password reset or account deletion records the time in `user_revoked:{user_id}`. Every token of a login made before that time is refused. A token carries the time of its login in milliseconds (`auth_ms`), and a refresh passes that time on, so a login or refresh that runs at the same moment as the reset does not survive it. With several backends their clocks must agree (NTP): a login counts as made before the reset by the time of the server it was made on.
 
 Each backend process remembers a session it read for 30 seconds. With several backend processes, a session that was ended through one of them can work for that long on another.
 

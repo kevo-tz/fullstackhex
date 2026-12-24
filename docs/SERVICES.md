@@ -147,7 +147,7 @@ app = FastAPI()
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "service": "py-api", "version": "0.14.5"}
+    return {"status": "ok", "service": "py-api", "version": PY_API_VERSION}
 ```
 
 > **Note:** Add new routes here as Python business logic grows. py-api runs

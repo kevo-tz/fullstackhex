@@ -870,6 +870,7 @@ pub async fn me(auth_user: AuthUser) -> impl IntoResponse {
 pub async fn delete_account(
     State(state): State<AuthState>,
     auth_user: AuthUser,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let result = sqlx::query("DELETE FROM users WHERE id = $1::uuid")
         .bind(&auth_user.user_id)
@@ -882,7 +883,12 @@ pub async fn delete_account(
 
     // The account is gone either way, so a Redis failure must not be reported
     // as a failed deletion.
-    if let Err(e) = revoke_all(&state, &auth_user.user_id).await {
+    // The tokens of this request also end by their ID, whatever the clock of
+    // the server that issued them says.
+    let revoked = revoke_all(&state, &auth_user.user_id).await;
+    let blacklisted =
+        blacklist_access_tokens(&state, Some(&auth_user), cookie_header(&headers)).await;
+    if let Err(e) = revoked.and(blacklisted) {
         tracing::error!(user_id = %auth_user.user_id, error = %e, "token revocation failed after account deletion");
     }
 

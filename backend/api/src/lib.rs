@@ -43,7 +43,7 @@ pub(crate) fn parse_env_or<T: std::str::FromStr>(key: &str, default: T) -> T {
 pub(crate) fn db_err(e: sqlx::Error, context: &'static str) -> domain::error::ApiError {
     tracing::warn!(error = %e, "{context}");
     ::metrics::counter!("notes_query_errors_total").increment(1);
-    domain::error::ApiError::InternalError(context.into())
+    domain::error::ApiError::from_query(&e, context)
 }
 
 /// Newtype to carry DEV_USER_ID via request extensions.
@@ -126,22 +126,54 @@ impl FromRef<AppState> for Arc<WebSocketState> {
     }
 }
 
+/// Call `connect` up to `attempts` times, 2 seconds apart, while it fails with
+/// an error for which `retryable` holds. Returns the last result.
+async fn retry_connect<T, E, F>(
+    attempts: u32,
+    service: &str,
+    retryable: impl Fn(&E) -> bool,
+    connect: impl Fn() -> F,
+) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: Future<Output = Result<T, E>>,
+{
+    let mut attempt = 1;
+    loop {
+        match connect().await {
+            Err(e) if attempt < attempts && retryable(&e) => {
+                tracing::warn!(error = %e, service, attempt, "connection failed — retrying");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub async fn router(
     prometheus_handle: PrometheusHandle,
 ) -> Result<(Router, Arc<AppState>), Box<dyn std::error::Error + Send + Sync>> {
+    // A dependency that is down at startup stays disabled until the next restart.
+    // That suits development; in production it may merely be starting up too
+    // (after a reboot Docker starts all containers at once), so wait for it.
+    let connect_attempts = match std::env::var("PRODUCTION") {
+        Ok(_) => 15,
+        Err(_) => 1,
+    };
+
     let db = match std::env::var("DATABASE_URL") {
         Ok(url) => {
-            match PgPoolOptions::new()
+            let options = PgPoolOptions::new()
                 .max_connections(
                     std::env::var("DB_MAX_CONNECTIONS")
                         .ok()
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(20),
                 )
-                .acquire_timeout(Duration::from_secs(2))
-                .connect(&url)
-                .await
-            {
+                .acquire_timeout(Duration::from_secs(2));
+            let connect = || options.clone().connect(&url);
+            match retry_connect(connect_attempts, "database", |_| true, connect).await {
                 Ok(pool) => {
                     if let Err(e) = db::run_migrations(&pool).await {
                         tracing::error!(error = %e, "database migration failed — aborting startup");
@@ -160,7 +192,9 @@ pub async fn router(
         _ => None,
     };
 
-    let redis = match cache::RedisClient::from_env().await {
+    let configured = |e: &cache::CacheError| !matches!(e, cache::CacheError::NotConfigured);
+    let connect = cache::RedisClient::from_env;
+    let redis = match retry_connect(connect_attempts, "redis", configured, connect).await {
         Ok(client) => Some(Arc::new(client)),
         Err(cache::CacheError::NotConfigured) => {
             tracing::info!("REDIS_URL not set — Redis features disabled");
@@ -232,15 +266,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics::metrics_handler))
         .route("/metrics/python", get(metrics::metrics_python_proxy))
         .route("/live", get(live::ws_handler))
-        .layer(axum::middleware::from_fn(metrics::track_metrics))
         .with_state(state.clone());
-
-    let flags = state.health.feature_flags;
-    router = router
-        .layer(axum::middleware::from_fn(
-            middleware::maintenance_middleware,
-        ))
-        .layer(Extension(flags));
 
     if let Some(auth_router) = auth_routes(&state) {
         router = router.nest("/auth", auth_router);
@@ -274,7 +300,7 @@ fn build_router(state: Arc<AppState>) -> Router {
             .route("/{id}", axum::routing::get(notes::get_note))
             .route("/{id}", axum::routing::put(notes::update_note))
             .route("/{id}", axum::routing::delete(notes::delete_note))
-            .layer(DefaultBodyLimit::max(128 * 1024))
+            .layer(DefaultBodyLimit::max(notes::MAX_REQUEST_BYTES))
             .with_state(state.clone());
 
         if state.auth.is_none() {
@@ -312,7 +338,13 @@ fn build_router(state: Arc<AppState>) -> Router {
         }
     }
 
+    // Last, because a layer only covers the routes added before it.
     router
+        .layer(axum::middleware::from_fn(
+            middleware::maintenance_middleware,
+        ))
+        .layer(Extension(state.health.feature_flags))
+        .layer(axum::middleware::from_fn(metrics::track_metrics))
 }
 
 fn health_routes() -> Router<Arc<AppState>> {
@@ -343,7 +375,7 @@ fn auth_routes(state: &Arc<AppState>) -> Option<Router> {
             auth_svc.config.google_client_secret.clone(),
             auth_svc.config.github_client_id.clone(),
             auth_svc.config.github_client_secret.clone(),
-            reqwest::Client::new(),
+            reqwest::Client::new(), // each provider call sets its own timeout
         )),
     };
     Some(
@@ -380,10 +412,7 @@ fn auth_routes(state: &Arc<AppState>) -> Option<Router> {
 
 fn storage_routes(state: &Arc<AppState>) -> Option<Router> {
     let storage_svc = state.storage.as_ref()?;
-    let storage_state = storage::routes::StorageState {
-        client: reqwest::Client::new(),
-        config: storage_svc.config.clone(),
-    };
+    let storage_state = storage::routes::StorageState::new(storage_svc.config.clone());
     Some(
         Router::new()
             .route("/{key}", axum::routing::put(storage::routes::upload))
@@ -420,6 +449,26 @@ mod proptests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_connect_waits_for_a_late_service() {
+        let calls = std::cell::Cell::new(0);
+        let connect = |ready_at: u32| {
+            calls.set(calls.get() + 1);
+            std::future::ready(match calls.get() >= ready_at {
+                true => Ok(calls.get()),
+                false => Err("refused"),
+            })
+        };
+        assert_eq!(retry_connect(5, "x", |_| true, || connect(3)).await, Ok(3));
+        calls.set(0);
+        let gave_up = retry_connect(5, "x", |_| true, || connect(9)).await;
+        assert_eq!((gave_up, calls.get()), (Err("refused"), 5));
+        calls.set(0);
+        let not_configured = retry_connect(5, "x", |_| false, || connect(9)).await;
+        assert_eq!((not_configured, calls.get()), (Err("refused"), 1));
+    }
+
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 

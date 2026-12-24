@@ -74,6 +74,7 @@ proptest! {
             iat,
             iss: "test-issuer".to_string(),
             jti: uuid::Uuid::new_v4().to_string(),
+            auth_ms: None,
         };
         let json = serde_json::to_string(&claims).unwrap();
         let deserialized: Claims = serde_json::from_str(&json).unwrap();
@@ -93,9 +94,11 @@ proptest! {
         prop_assume!(password.len() <= 1024, "password too long for test");
         let body = crate::routes::RegisterRequest { email, password, name };
         let result = crate::routes::validate_registration(&body);
-        let email_ok = !body.email.is_empty() && body.email.contains('@');
+        let storable = |v: &str| v.chars().count() <= 255 && !v.contains('\0');
+        let email_ok = body.email.contains('@') && storable(&body.email);
         let password_ok = body.password.len() >= 8;
-        if email_ok && password_ok {
+        let name_ok = body.name.as_deref().is_none_or(storable);
+        if email_ok && password_ok && name_ok {
             assert!(result.is_ok(), "valid input should be accepted");
         } else {
             assert!(result.is_err(), "invalid input should be rejected");

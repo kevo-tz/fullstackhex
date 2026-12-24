@@ -15,9 +15,12 @@ import redis.asyncio as aioredis
 from fastapi import FastAPI, Request, Response
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
+    REGISTRY,
+    CollectorRegistry,
     Counter,
     Histogram,
     generate_latest,
+    multiprocess,
 )
 
 logger = logging.getLogger("py-api")
@@ -42,12 +45,11 @@ async def lifespan(_app: FastAPI):
     try:
         await redis_client.ping()
     except Exception as e:  # noqa: BLE001 — any Redis failure must degrade, not block startup
-        logger.warning("Redis connection failed — HMAC nonce dedup disabled: %s", e)
-        redis_client = None
+        # Keep the client: it connects again on its own once Redis is back.
+        logger.warning("Redis connection failed — no HMAC nonce dedup until it is up: %s", e)
     yield
-    if redis_client is not None:
-        await redis_client.aclose()
-        redis_client = None
+    await redis_client.aclose()
+    redis_client = None
 
 
 app = FastAPI(lifespan=lifespan)
@@ -112,8 +114,9 @@ class JsonFormatter(logging.Formatter):
             "target": record.name,
             "message": record.getMessage(),
         }
-        if hasattr(record, "trace_id"):
-            obj["trace_id"] = record.trace_id
+        for field in ("trace_id", "duration_ms", "status_code"):
+            if hasattr(record, field):
+                obj[field] = getattr(record, field)
         if record.exc_info and record.exc_info[1]:
             obj["error"] = str(record.exc_info[1])
         return json.dumps(obj)
@@ -426,7 +429,12 @@ def health(request: Request) -> dict[str, str]:
 @app.get("/metrics")
 def metrics() -> Response:
     """Prometheus metrics endpoint — returns raw metrics in OpenMetrics format."""
+    registry = REGISTRY
+    if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+        # Several workers: add up the values that each of them keeps on disk.
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
     return Response(
-        content=generate_latest(),
+        content=generate_latest(registry),
         media_type=CONTENT_TYPE_LATEST,
     )

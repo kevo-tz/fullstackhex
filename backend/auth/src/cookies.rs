@@ -40,14 +40,25 @@ pub fn set_cookie(
     Ok(())
 }
 
-/// Set cookies for access_token, refresh_token, and csrf_token.
+/// Expire every cookie that [`set_auth_cookies`] sets.
+pub fn clear_auth_cookies(headers: &mut HeaderMap, secure: bool) -> Result<(), ApiError> {
+    for name in ["session", "access_token", "refresh_token"] {
+        set_cookie(headers, name, "", 0, true, secure)?;
+    }
+    set_cookie(headers, "csrf_token", "", 0, false, secure)
+}
+
+/// Set the session, access_token, refresh_token and csrf_token cookies.
 /// Returns the generated CSRF token for inclusion in the response body.
-/// Optionally sets a session cookie if `session_id` is provided.
+///
+/// csrf_token lives as long as the refresh token. It is the only cookie that
+/// scripts can read, so the frontend uses it to tell that a refresh is worth
+/// trying after the short-lived session cookie has expired.
 pub fn set_auth_cookies(
     headers: &mut HeaderMap,
     access_token: &str,
     refresh_token: &str,
-    session_id: Option<&str>,
+    session_id: &str,
     jwt_expiry: u64,
     refresh_expiry: u64,
     cookie_secure: bool,
@@ -73,12 +84,17 @@ pub fn set_auth_cookies(
         headers,
         "csrf_token",
         &csrf_token,
-        jwt_expiry,
+        refresh_expiry,
         false,
         cookie_secure,
     )?;
-    if let Some(sid) = session_id {
-        set_cookie(headers, "session", sid, jwt_expiry, true, cookie_secure)?;
-    }
+    set_cookie(
+        headers,
+        "session",
+        session_id,
+        jwt_expiry,
+        true,
+        cookie_secure,
+    )?;
     Ok(csrf_token)
 }

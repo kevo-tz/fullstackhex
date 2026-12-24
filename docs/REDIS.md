@@ -7,7 +7,6 @@ Application-layer caching, session store, rate limiting, and pub/sub via Redis.
 | Env Var | Default | Description |
 |---------|---------|-------------|
 | `REDIS_URL` | — | Required. `redis://localhost:6379` |
-| `REDIS_POOL_SIZE` | `10` | Connection pool size. |
 | `REDIS_SAVE` | `"900 1 300 10 60 10000"` | Redis persistence schedule. Quote the value. |
 
 Redis is optional — when `REDIS_URL` is unset, Redis-dependent features (rate limiting, sessions, caching) are disabled gracefully.
@@ -19,10 +18,12 @@ All keys are prefixed to avoid collisions:
 | Namespace | Pattern | TTL | Purpose |
 |-----------|---------|-----|---------|
 | `session` | `session:{id}` | Configurable | User session data. |
-| `refresh` | `refresh:{token}` | `JWT_REFRESH_EXPIRY` | Refresh token → user_id mapping. |
-| `blacklist` | `blacklist:{jti}` | `JWT_EXPIRY` | Blacklisted JWT IDs after logout. |
+| `refresh` | `refresh:{token}` | `JWT_REFRESH_EXPIRY` | Refresh token → user ID and time of issue. |
+| `blacklist` | `blacklist:{jti}` | `JWT_EXPIRY` + 120 s | Blacklisted JWT IDs after logout or account deletion. |
 | `ratelimit` | `ratelimit:{key}` | Window + 60s | Sliding window rate limit counters. |
 | `backoff` | `backoff:{ip}:{endpoint}` | Threshold-based | Brute-force failure counters. |
+| `backoff_block` | `backoff_block:{ip}:{endpoint}` | Block length | Present while an IP is blocked. |
+| `user_revoked` | `user_revoked:{user_id}` | `JWT_REFRESH_EXPIRY` | Tokens of a login made before this time (Unix ms) are refused. |
 | `cache` | `cache:{key}` | Per-call | General-purpose key-value cache. |
 
 ## Session Store
@@ -61,10 +62,6 @@ Progressive backoff on login failures per IP+endpoint. Uses a Lua script for ato
 
 Refresh token rotation uses a Lua script for atomic GET+DEL — prevents token family leaks under concurrent refresh requests.
 
-## Connection Pool Tuning
-
-The pool uses `fred` with a configurable pool size. Increase `REDIS_POOL_SIZE` if you see pool timeout errors under load. Each `RedisClient` holds one connection pool shared across all operations.
-
 ## Pub/Sub
 
-`cache/src/pubsub.rs` provides publish/subscribe helpers. Not currently wired into application routes — available for real-time features.
+`cache/src/pubsub.rs` provides publish/subscribe helpers. A subscriber receives only the messages of its own channel, subscribes again after a lost connection, and skips messages it was too slow to read. Messages sent while it was disconnected are lost.

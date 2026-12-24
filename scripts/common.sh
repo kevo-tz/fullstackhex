@@ -27,7 +27,8 @@ log_error() {
     echo -e "${RED}[ERROR]${NC} $1" >&2
 }
 
-# Source .env file if it exists
+# Source .env and export all of it, secrets included: only for scripts that
+# start the services themselves. config.sh has already read it for the others.
 load_env() {
     if [ -f .env ]; then
         set -a
@@ -85,7 +86,7 @@ check_redis() {
     local redis_port
     redis_port="${REDIS_PORT:-6379}"
 
-    if redis-cli -h "$redis_host" -p "$redis_port" ping > /dev/null 2>&1; then
+    if REDISCLI_AUTH="${REDIS_PASSWORD:-}" redis-cli -h "$redis_host" -p "$redis_port" ping > /dev/null 2>&1; then
         log_success "Redis is healthy"
         return 0
     else

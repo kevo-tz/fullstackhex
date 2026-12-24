@@ -17,6 +17,11 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/common.sh"
 
+# Settings from .env come first; the defaults below fill in what it leaves out.
+# Not exported: see above. dev.sh, which starts the services, calls load_env.
+# shellcheck source=/dev/null
+source .env
+
 # Repository root
 REPO_ROOT="$(get_repo_root)"
 
@@ -65,8 +70,8 @@ HTML_REPORT_DIR="${HTML_REPORT_DIR:-.performance}"
 
 # Process state
 PID_DIR="${PID_DIR:-/tmp/fullstackhex-dev}"
-# Fall back to PYTHON_SIDECAR_SOCKET from .env so dev.sh matches Rust's expectation
-PYTHON_SOCK="${PYTHON_SOCK:-${PYTHON_SIDECAR_SOCKET:-/tmp/py-api.sock}}"
+# PYTHON_SIDECAR_SOCKET in .env is where the Rust backend looks for the sidecar.
+PYTHON_SOCK="${PYTHON_SOCK:-${PYTHON_SIDECAR_SOCKET:-/tmp/fullstackhex-python.sock}}"
 
 # Startup timing
 POSTGRES_RETRIES="${POSTGRES_RETRIES:-6}"

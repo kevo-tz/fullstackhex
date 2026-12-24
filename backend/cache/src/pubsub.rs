@@ -3,7 +3,11 @@
 //! Provides publish and subscribe functionality for inter-process communication.
 
 use super::{CacheError, RedisClient};
+use fred::clients::SubscriberClient;
 use fred::prelude::*;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{OnceCell, broadcast};
 
 /// A message received from a Redis channel.
 #[derive(Debug, Clone)]
@@ -12,69 +16,65 @@ pub struct PubSubMessage {
     pub payload: String,
 }
 
-/// Shared state for the lazily-initialized Redis subscriber.
+/// The channels this process listens to, by full channel name.
 ///
-/// One Redis client and one background task are shared by every subscriber
-/// returned from [`RedisClient::subscribe`]. The `ready` watch channel signals
-/// when the subscriber has finished connecting (or failed to connect) so the
-/// first `subscribe` call can surface connection errors.
-pub(crate) struct SharedSubscriber {
-    sender: tokio::sync::broadcast::Sender<PubSubMessage>,
-    ready: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+/// Each channel has one Redis connection and one background task, shared by all
+/// receivers of that channel. A cell stays empty when connecting fails, so the
+/// next [`RedisClient::subscribe`] tries again.
+#[derive(Default)]
+pub(crate) struct Subscriptions {
+    channels: Mutex<HashMap<String, Arc<OnceCell<broadcast::Sender<PubSubMessage>>>>>,
 }
 
-/// Run the shared Redis subscriber in a background task.
-///
-/// Connects a dedicated subscriber client, subscribes to `full_channel`, then
-/// forwards every incoming message to the broadcast sender until the stream
-/// ends. `ready_tx` is set once the initial connection succeeds or fails.
-async fn run_subscriber(
-    subscriber_client: Client,
-    full_channel: String,
-    tx: tokio::sync::broadcast::Sender<PubSubMessage>,
-    ready_tx: &tokio::sync::watch::Sender<Option<Result<(), String>>>,
-) -> Result<(), CacheError> {
-    subscriber_client
-        .init()
-        .await
-        .map_err(CacheError::CommandFailed)?;
-    subscriber_client
-        .subscribe(&full_channel)
-        .await
-        .map_err(CacheError::CommandFailed)?;
-    let _ = ready_tx.send(Some(Ok(())));
-
-    let mut message_rx = subscriber_client.message_rx();
-    loop {
-        match message_rx.recv().await {
-            Ok(message) => {
-                let channel_str = message.channel.to_string();
-                let payload = match message.value.clone().convert::<String>() {
-                    Ok(s) => s,
-                    Err(_) => {
-                        // Fallback: try as lossy UTF-8
-                        match message.value.as_str_lossy() {
-                            Some(cow) => cow.to_string(),
-                            None => continue, // skip messages that can't be converted
-                        }
-                    }
-                };
-                let msg = PubSubMessage {
-                    channel: channel_str,
-                    payload,
-                };
-                if tx.send(msg).is_err() {
-                    tracing::debug!("pubsub broadcast has no receivers");
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "pubsub message receive error");
-                break;
-            }
-        }
+/// Connect a dedicated subscriber client to `full_channel` and forward its
+/// messages in a background task that lives as long as the process.
+async fn connect_subscriber(
+    client: &Client,
+    full_channel: &str,
+) -> Result<broadcast::Sender<PubSubMessage>, CacheError> {
+    let subscriber = SubscriberClient::new(
+        client.client_config(),
+        Some(client.perf_config()),
+        Some(client.connection_config().clone()),
+        client.client_reconnect_policy(),
+    );
+    subscriber.init().await?;
+    let mut message_rx = subscriber.message_rx();
+    // Subscribes again whenever the connection was lost and restored.
+    let resubscriber = subscriber.manage_subscriptions();
+    if let Err(e) = subscriber.subscribe(full_channel).await {
+        resubscriber.abort();
+        let _ = subscriber.quit().await;
+        return Err(e.into());
     }
-    let _ = subscriber_client.quit().await;
-    Ok(())
+
+    let (tx, _) = broadcast::channel(256);
+    let sender = tx.clone();
+    tokio::spawn(async move {
+        // Owned by the task: dropping the client would end the subscription.
+        let _subscriber = subscriber;
+        loop {
+            let message = match message_rx.recv().await {
+                Ok(message) => message,
+                Err(broadcast::error::RecvError::Lagged(count)) => {
+                    tracing::warn!(count, "pubsub burst — messages dropped");
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            // Skip messages that are not text.
+            let Some(payload) = message.value.as_str_lossy() else {
+                continue;
+            };
+            // An error only means that nobody is listening right now.
+            let _ = tx.send(PubSubMessage {
+                channel: message.channel.to_string(),
+                payload: payload.into_owned(),
+            });
+        }
+        tracing::warn!("pubsub subscriber stopped");
+    });
+    Ok(sender)
 }
 
 impl RedisClient {
@@ -90,47 +90,25 @@ impl RedisClient {
 
     /// Subscribe to a channel and return messages as a broadcast receiver.
     ///
-    /// The first call lazily spawns ONE background task with a dedicated Redis
-    /// subscriber connection. Subsequent calls reuse that subscriber and simply
-    /// return a new [`tokio::sync::broadcast::Receiver`] backed by the same
-    /// internal broadcast channel, so all subscribers share a single Redis
-    /// connection and a single background task.
+    /// The first call for a channel opens one dedicated Redis connection; later
+    /// calls for the same channel share it.
     pub async fn subscribe(
         &self,
         channel: &str,
-    ) -> Result<tokio::sync::broadcast::Receiver<PubSubMessage>, CacheError> {
+    ) -> Result<broadcast::Receiver<PubSubMessage>, CacheError> {
         let full_channel = self.make_key("pubsub", channel);
-
-        let shared = self.pubsub_subscriber.get_or_init(|| {
-            let (tx, _) = tokio::sync::broadcast::channel(256);
-            let (ready_tx, ready_rx) = tokio::sync::watch::channel(None);
-            let subscriber_client = self.client.clone_new();
-            let task_tx = tx.clone();
-            tokio::spawn(async move {
-                let result =
-                    run_subscriber(subscriber_client, full_channel, task_tx, &ready_tx).await;
-                let _ = ready_tx.send(Some(result.map_err(|e| e.to_string())));
-            });
-            SharedSubscriber {
-                sender: tx,
-                ready: ready_rx,
-            }
-        });
-
-        let mut ready = shared.ready.clone();
-        if ready.borrow().is_none() {
-            let _ = ready.changed().await;
-        }
-        match ready.borrow().as_ref() {
-            Some(Ok(())) => Ok(shared.sender.subscribe()),
-            Some(Err(e)) => Err(CacheError::CommandFailed(fred::error::Error::new(
-                fred::error::ErrorKind::IO,
-                e.clone(),
-            ))),
-            None => Err(CacheError::ConnectionFailed(
-                "pubsub subscriber did not start".into(),
-            )),
-        }
+        let cell = {
+            let mut channels = self
+                .subscriptions
+                .channels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            channels.entry(full_channel.clone()).or_default().clone()
+        };
+        let sender = cell
+            .get_or_try_init(|| connect_subscriber(&self.client, &full_channel))
+            .await?;
+        Ok(sender.subscribe())
     }
 }
 
@@ -186,5 +164,68 @@ mod tests {
             .expect("timeout msg2")
             .expect("receive error");
         assert_eq!(msg2.payload, "msg2");
+    }
+
+    async fn next(rx: &mut tokio::sync::broadcast::Receiver<super::PubSubMessage>) -> String {
+        tokio::time::timeout(tokio::time::Duration::from_secs(3), rx.recv())
+            .await
+            .expect("timeout waiting for message")
+            .expect("receive error")
+            .payload
+    }
+
+    #[tokio::test]
+    async fn integration_channels_do_not_mix() {
+        let url = super::super::test_util::require_redis_url();
+        let Some(client) = super::super::test_util::test_client(&url, "test-mix").await else {
+            return;
+        };
+        let mut first = client.subscribe("first").await.unwrap();
+        let mut second = client.subscribe("second").await.unwrap();
+        client.publish("first", "for first").await.unwrap();
+        client.publish("second", "for second").await.unwrap();
+        assert_eq!(next(&mut first).await, "for first");
+        assert_eq!(next(&mut second).await, "for second");
+    }
+
+    #[tokio::test]
+    async fn integration_subscription_survives_bursts_and_reconnects() {
+        use fred::prelude::*;
+        let url = super::super::test_util::require_redis_url();
+        let Some(client) = super::super::test_util::test_client(&url, "test-burst").await else {
+            return;
+        };
+        let mut rx = client.subscribe("events").await.unwrap();
+        // More messages at once than the library's own buffer holds. The test
+        // runtime has one thread, so the forwarder falls behind.
+        let script = "for i = 1, 500 do redis.call('PUBLISH', KEYS[1], i) end";
+        let key = client.make_key("pubsub", "events");
+        let _: Value = client.client().eval(script, key, ()).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+        let mut rx_after = client.subscribe("events").await.unwrap();
+        client.publish("events", "after burst").await.unwrap();
+        assert_eq!(next(&mut rx_after).await, "after burst");
+        drop(rx_after);
+
+        // Redis drops the subscriber connection (restart, network).
+        let killed: i64 = client
+            .client()
+            .custom(
+                fred::types::CustomCommand::new_static("CLIENT", None, false),
+                vec!["KILL", "TYPE", "pubsub"],
+            )
+            .await
+            .unwrap();
+        assert!(killed >= 1);
+        rx = rx.resubscribe();
+        for _ in 0..50 {
+            client.publish("events", "after reconnect").await.unwrap();
+            let wait = tokio::time::Duration::from_millis(100);
+            if let Ok(msg) = tokio::time::timeout(wait, rx.recv()).await {
+                assert_eq!(msg.unwrap().payload, "after reconnect");
+                return;
+            }
+        }
+        panic!("no messages after the subscriber reconnected");
     }
 }

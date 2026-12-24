@@ -37,30 +37,21 @@ if [ "$MODE" = "dev" ]; then
     -out "$CERTS_DIR/fullchain.pem" \
     -subj "/C=US/ST=Development/L=Local/O=FullStackHex/CN=localhost" 2>/dev/null
   chmod 644 "$CERTS_DIR/fullchain.pem"
-  chmod 600 "$CERTS_DIR/privkey.pem"
+  # Readable for the nginx container, which runs as another user (uid 101).
+  chmod 644 "$CERTS_DIR/privkey.pem"
   echo "Self-signed certificates generated in $CERTS_DIR"
 elif [ "$MODE" = "prod" ]; then
   if [ -z "$DOMAIN" ]; then
     echo "Error: --domain is required for --prod mode"
     exit 1
   fi
-  if ! command -v certbot &>/dev/null; then
-    echo "Error: certbot not found. Install it first:"
-    echo "  sudo apt-get install certbot"
-    exit 1
-  fi
-  DEPLOY_HOOK="$REPO_ROOT/compose/nginx/certbot-deploy-hook.sh"
-  cat > "$DEPLOY_HOOK" <<'HOOK'
-#!/usr/bin/env bash
-set -euo pipefail
-cp -L /etc/letsencrypt/live/$RENEWED_DOMAIN/fullchain.pem /etc/nginx/certs/
-cp -L /etc/letsencrypt/live/$RENEWED_DOMAIN/privkey.pem /etc/nginx/certs/
-chmod 644 /etc/nginx/certs/fullchain.pem
-chmod 600 /etc/nginx/certs/privkey.pem
-nginx -s reload 2>/dev/null || true
-HOOK
-  chmod +x "$DEPLOY_HOOK"
-  certbot certonly --standalone -d "$DOMAIN" --deploy-hook "$DEPLOY_HOOK"
+  # The certbot container keeps its state in compose/nginx/certs, where the
+  # certbot service of compose/prod.yml finds it for renewals. Port 80 must be
+  # free: run this before the first `up`.
+  cd "$REPO_ROOT"
+  docker compose --env-file .env -f compose/prod.yml run --rm --no-deps -p 80:80 \
+    --entrypoint certbot certbot \
+    certonly --standalone -d "$DOMAIN" --deploy-hook /certbot-deploy-hook.sh
   echo "Let's Encrypt certificates deployed for $DOMAIN"
 else
   usage

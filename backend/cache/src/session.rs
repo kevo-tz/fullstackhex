@@ -8,6 +8,7 @@ use fred::interfaces::LuaInterface;
 use fred::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,15 @@ static SESSION_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Session)>>> = Onc
 /// Hard cap on the in-process session cache to bound memory.
 const MAX_SESSION_CACHE_ENTRIES: usize = 100_000;
 
-/// How long a session stays in the in-process cache before a Redis refetch.
-const SESSION_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Longest time a session stays in the in-process cache before a Redis refetch.
+///
+/// Also the longest time a session destroyed by *another* backend instance
+/// keeps working here, so keep it short.
+const SESSION_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Bumped whenever sessions are destroyed. A lookup that read Redis before a
+/// destroy must not put the dead session back into the cache afterwards.
+static SESSION_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Look up a session in the in-process cache.
 ///
@@ -42,28 +50,34 @@ fn session_cache_get(session_id: &str) -> Option<Session> {
     }
 }
 
-/// Store a session in the in-process cache until the TTL expires.
-fn session_cache_put(session_id: &str, session: &Session) {
+/// Store a session in the in-process cache for `ttl`, unless a session was
+/// destroyed since `epoch` was read.
+fn session_cache_put(session_id: &str, session: &Session, ttl: Duration, epoch: u64) {
     let cache = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let Ok(mut map) = cache.lock() else {
         return;
     };
+    // Checked under the lock: destroys bump the epoch before they take it.
+    if SESSION_CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+        return;
+    }
     if map.len() >= MAX_SESSION_CACHE_ENTRIES {
         map.clear();
     }
     map.insert(
         session_id.to_string(),
-        (Instant::now() + SESSION_CACHE_TTL, session.clone()),
+        (Instant::now() + ttl, session.clone()),
     );
 }
 
-/// Remove a session from the in-process cache.
-fn session_cache_remove(session_id: &str) {
+/// Drop every cached session `dead` matches. Call after Redis was updated.
+fn session_cache_evict(dead: impl Fn(&str, &Session) -> bool) {
+    SESSION_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
     let Some(cache) = SESSION_CACHE.get() else {
         return;
     };
     if let Ok(mut map) = cache.lock() {
-        map.remove(session_id);
+        map.retain(|id, (_, session)| !dead(id, session));
     }
 }
 
@@ -81,7 +95,9 @@ impl RedisClient {
     /// Create a new session and return the session ID.
     ///
     /// Uses a Lua script to atomically SET the session JSON, SADD to the
-    /// user→sessions set, and EXPIRE both keys in a single round-trip.
+    /// user→sessions set, and EXPIRE both keys in a single round-trip. IDs of
+    /// sessions that have expired are dropped from the set, which otherwise
+    /// never shrinks for a user who keeps signing in.
     pub async fn session_create(
         &self,
         session: &Session,
@@ -94,8 +110,14 @@ impl RedisClient {
             .map_err(|e| CacheError::SerializationFailed(e.to_string()))?;
 
         // KEYS[1] = session:<id>, KEYS[2] = user_sessions:<uid>
-        // ARGV[1] = session JSON, ARGV[2] = session_id, ARGV[3] = TTL seconds
+        // ARGV[1] = session JSON, ARGV[2] = session_id, ARGV[3] = TTL seconds,
+        // ARGV[4] = session key prefix
         let script = r#"
+            for _, id in ipairs(redis.call('SMEMBERS', KEYS[2])) do
+                if redis.call('EXISTS', ARGV[4] .. id) == 0 then
+                    redis.call('SREM', KEYS[2], id)
+                end
+            end
             redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
             redis.call('SADD', KEYS[2], ARGV[2])
             redis.call('EXPIRE', KEYS[2], ARGV[3])
@@ -106,50 +128,45 @@ impl RedisClient {
             .eval(
                 script,
                 vec![key, user_key],
-                vec![json, session_id.clone(), ttl.as_secs().to_string()],
+                vec![
+                    json,
+                    session_id.clone(),
+                    ttl.as_secs().to_string(),
+                    self.make_key("session", ""),
+                ],
             )
             .await
             .map_err(CacheError::CommandFailed)
     }
 
-    /// Destroy all sessions for a user (used after password reset).
+    /// Destroy all sessions for a user (password reset, account deletion).
     ///
-    /// Atomically reads and deletes the user's session set, then deletes each
-    /// individual session key. Uses RENAME to atomically move the set to a
-    /// temp key, eliminating any TOCTOU between reading members and deleting
-    /// the set. Best-effort: logs warnings on individual failures but does not
-    /// return an error — the password reset has already succeeded.
+    /// One Lua script reads the user's session set and deletes the sessions and
+    /// the set, so a session created meanwhile is either destroyed too or kept
+    /// together with its entry in a new set. Best-effort: logs a warning on
+    /// failure, because the caller's own change has already succeeded.
     pub async fn session_destroy_all_for_user(&self, user_id: &str) {
-        let user_key = self.make_key("user_sessions", user_id);
-        let temp_key = format!("{user_key}:destroying");
-
-        // Atomically rename the set to a temp key. If no key exists (already
-        // deleted or no sessions), RENAME returns an error — bail out early.
-        let renamed: Result<(), _> = self.client.rename(&user_key, &temp_key).await;
-        if renamed.is_err() {
-            return;
+        // KEYS[1] = user_sessions:<uid>, ARGV[1] = session key prefix
+        let script = r#"
+            local ids = redis.call('SMEMBERS', KEYS[1])
+            for _, id in ipairs(ids) do
+                redis.call('DEL', ARGV[1] .. id)
+            end
+            redis.call('DEL', KEYS[1])
+            return #ids
+        "#;
+        let result: Result<i64, _> = self
+            .client
+            .eval(
+                script,
+                vec![self.make_key("user_sessions", user_id)],
+                vec![self.make_key("session", "")],
+            )
+            .await;
+        if let Err(e) = result {
+            tracing::warn!(user_id, error = %e, "failed to destroy the user's sessions");
         }
-
-        // Now operate on the temp key — the original key is gone, so no new
-        // sessions can be added to the set we're about to delete.
-        let session_ids: Vec<String> = self.client.smembers(&temp_key).await.unwrap_or_default();
-
-        let _: () = self.client.del(&temp_key).await.unwrap_or_default();
-
-        // Batch delete all session keys in one call
-        let session_keys: Vec<String> = session_ids
-            .iter()
-            .map(|sid| self.make_key("session", sid))
-            .collect();
-        if let Err(e) = self.client.del::<(), _>(session_keys).await {
-            tracing::warn!(error = %e, "failed to delete some sessions during user invalidation");
-        }
-
-        // Drop all cached sessions belonging to this user.
-        let cache = SESSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(mut map) = cache.lock() {
-            map.retain(|_, (_, session)| session.user_id != user_id);
-        }
+        session_cache_evict(|_, session| session.user_id == user_id);
     }
 
     /// Get a session by ID.
@@ -158,22 +175,38 @@ impl RedisClient {
             return Ok(session);
         }
 
-        let key = self.make_key("session", session_id);
-        let result: Option<String> = self
+        let epoch = SESSION_CACHE_EPOCH.load(Ordering::SeqCst);
+        // The remaining TTL comes along, so the in-process copy never outlives
+        // the session itself.
+        let script = r#"
+            local json = redis.call('GET', KEYS[1])
+            if json then
+                return {json, tostring(redis.call('PTTL', KEYS[1]))}
+            end
+            return {}
+        "#;
+        let result: Vec<String> = self
             .client
-            .get(&key)
+            .eval(
+                script,
+                vec![self.make_key("session", session_id)],
+                Vec::<String>::new(),
+            )
             .await
             .map_err(CacheError::CommandFailed)?;
 
-        match result {
-            Some(json) => {
-                let session: Session = serde_json::from_str(&json)
-                    .map_err(|e| CacheError::SerializationFailed(e.to_string()))?;
-                session_cache_put(session_id, &session);
-                Ok(session)
-            }
-            None => Err(CacheError::SessionNotFound),
-        }
+        let [json, ttl_ms] = result.as_slice() else {
+            return Err(CacheError::SessionNotFound);
+        };
+        let session: Session = serde_json::from_str(json)
+            .map_err(|e| CacheError::SerializationFailed(e.to_string()))?;
+        // A negative PTTL (no expiry) does not parse as u64: use the cap.
+        let ttl = ttl_ms
+            .parse()
+            .map_or(SESSION_CACHE_TTL, Duration::from_millis)
+            .min(SESSION_CACHE_TTL);
+        session_cache_put(session_id, &session, ttl, epoch);
+        Ok(session)
     }
 
     /// Destroy a session (logout).
@@ -209,7 +242,7 @@ impl RedisClient {
             .eval(script, vec![key], vec![session_id.to_string(), user_prefix])
             .await
             .map_err(CacheError::CommandFailed)?;
-        session_cache_remove(session_id);
+        session_cache_evict(|id, _| id == session_id);
         Ok(())
     }
 
@@ -275,5 +308,96 @@ mod tests {
         assert_eq!(original.name, deserialized.name);
         assert_eq!(original.provider, deserialized.provider);
         assert_eq!(original.created_at, deserialized.created_at);
+    }
+
+    async fn redis() -> Option<RedisClient> {
+        use super::super::test_util::{TEST_NAMESPACE, require_redis_url, test_client};
+        test_client(&require_redis_url(), TEST_NAMESPACE).await
+    }
+
+    fn session_for(user_id: &str) -> Session {
+        Session {
+            user_id: user_id.to_string(),
+            email: "s@example.com".to_string(),
+            name: None,
+            provider: "local".to_string(),
+            created_at: 1_700_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn integration_cached_session_ends_with_its_ttl() {
+        let Some(client) = redis().await else { return };
+        let user = uuid::Uuid::new_v4().to_string();
+        let id = client
+            .session_create(&session_for(&user), Duration::from_secs(1))
+            .await
+            .unwrap();
+        client.session_get(&id).await.unwrap(); // now cached in-process
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(matches!(
+            client.session_get(&id).await,
+            Err(CacheError::SessionNotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn integration_destroy_all_reaches_every_session_of_the_user_only() {
+        let Some(client) = redis().await else { return };
+        let (user, other) = (
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+        let ttl = Duration::from_secs(60);
+        let a = client.session_create(&session_for(&user), ttl).await;
+        let b = client.session_create(&session_for(&user), ttl).await;
+        let kept = client.session_create(&session_for(&other), ttl).await;
+        let (a, b, kept) = (a.unwrap(), b.unwrap(), kept.unwrap());
+        client.session_get(&a).await.unwrap();
+        client.session_destroy_all_for_user(&user).await;
+        assert!(client.session_get(&a).await.is_err());
+        assert!(client.session_get(&b).await.is_err());
+        assert!(client.session_get(&kept).await.is_ok());
+        // No sessions left: must be a quiet no-op.
+        client.session_destroy_all_for_user(&user).await;
+    }
+
+    #[tokio::test]
+    async fn integration_expired_sessions_leave_the_user_set() {
+        let Some(client) = redis().await else { return };
+        let user = uuid::Uuid::new_v4().to_string();
+        client
+            .session_create(&session_for(&user), Duration::from_secs(1))
+            .await
+            .unwrap();
+        let live = client
+            .session_create(&session_for(&user), Duration::from_secs(60))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let newest = client
+            .session_create(&session_for(&user), Duration::from_secs(60))
+            .await
+            .unwrap();
+        let mut ids: Vec<String> = client
+            .client
+            .smembers(client.make_key("user_sessions", &user))
+            .await
+            .unwrap();
+        ids.sort();
+        let mut expected = vec![live, newest];
+        expected.sort();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn stale_lookup_does_not_resurrect_a_destroyed_session() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let session = session_for("epoch-user");
+        let epoch = SESSION_CACHE_EPOCH.load(Ordering::SeqCst);
+        // A logout lands between the lookup's Redis read and its cache write.
+        session_cache_evict(|cached, _| cached == id);
+        session_cache_put(&id, &session, SESSION_CACHE_TTL, epoch);
+        assert!(session_cache_get(&id).is_none());
     }
 }

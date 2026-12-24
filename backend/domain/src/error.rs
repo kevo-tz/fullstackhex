@@ -21,6 +21,8 @@ pub enum ApiError {
     NotFound(String),
     #[error("validation error: {0}")]
     ValidationError(String),
+    #[error("payload too large: {0}")]
+    PayloadTooLarge(String),
     #[error("rate limited: {0}")]
     RateLimited(String),
     #[error("conflict: {0}")]
@@ -64,6 +66,20 @@ impl From<cache::CacheError> for ApiError {
 }
 
 #[cfg(feature = "sqlx-conv")]
+impl ApiError {
+    /// A failed query, with `message` for the client. A database that gives no
+    /// connection in time is busy or down: 503, not 500, as trying again helps.
+    pub fn from_query(e: &sqlx::Error, message: &str) -> Self {
+        match e {
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => ApiError::ServiceUnavailable(
+                "The database is not available. Try again in a moment.".to_string(),
+            ),
+            _ => ApiError::InternalError(message.to_string()),
+        }
+    }
+}
+
+#[cfg(feature = "sqlx-conv")]
 impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         match &e {
@@ -97,6 +113,21 @@ impl From<db::DbError> for ApiError {
     }
 }
 
+/// The part of a server-side error that clients may see.
+///
+/// Such messages have the form `what failed: why`. The reason may quote a query,
+/// an internal address or another server's answer, so it only goes to the log.
+#[cfg(feature = "api")]
+fn public_message(message: &str) -> String {
+    match message.split_once(": ") {
+        Some((what_failed, _)) => {
+            tracing::warn!(error = message, "request failed");
+            what_failed.to_string()
+        }
+        None => message.to_string(),
+    }
+}
+
 #[cfg(feature = "api")]
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -109,6 +140,11 @@ impl IntoResponse for ApiError {
                 "VALIDATION_ERROR",
                 msg.clone(),
             ),
+            ApiError::PayloadTooLarge(msg) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "PAYLOAD_TOO_LARGE",
+                msg.clone(),
+            ),
             ApiError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg.clone()),
             ApiError::RateLimited(msg) => {
                 (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED", msg.clone())
@@ -116,12 +152,12 @@ impl IntoResponse for ApiError {
             ApiError::InternalError(msg) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_ERROR",
-                msg.clone(),
+                public_message(msg),
             ),
             ApiError::ServiceUnavailable(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "SERVICE_UNAVAILABLE",
-                msg.clone(),
+                public_message(msg),
             ),
         };
 
@@ -184,6 +220,19 @@ mod tests {
         let err = ApiError::Forbidden("denied".to_string());
         let resp = err.into_response();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn server_errors_do_not_reveal_the_reason() {
+        for err in [
+            ApiError::InternalError("Upload failed: <Error>secret</Error>".into()),
+            ApiError::ServiceUnavailable("Upload failed: tcp 10.0.0.7: refused".into()),
+        ] {
+            let resp = err.into_response();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["error"]["message"], "Upload failed");
+        }
     }
 
     #[tokio::test]
@@ -259,6 +308,16 @@ mod sqlx_conv_tests {
     fn sqlx_error_not_found_converts_to_not_found() {
         let err = ApiError::from(sqlx::Error::RowNotFound);
         assert!(matches!(err, ApiError::NotFound(_)));
+    }
+
+    #[test]
+    fn only_a_missing_connection_is_service_unavailable() {
+        for e in [sqlx::Error::PoolTimedOut, sqlx::Error::PoolClosed] {
+            let err = ApiError::from_query(&e, "failed");
+            assert!(matches!(err, ApiError::ServiceUnavailable(_)));
+        }
+        let err = ApiError::from_query(&sqlx::Error::Protocol("secret".into()), "failed");
+        assert!(matches!(err, ApiError::InternalError(m) if m == "failed"));
     }
 
     #[test]

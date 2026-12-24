@@ -64,15 +64,27 @@ export interface RetryControllerOptions {
   onGiveUp?: () => void;
 }
 
+export interface RetryController {
+  /** Start from the first attempt and the shortest delay. */
+  start: () => void;
+  /** Start unless already running, or stopped after the last attempt. */
+  ensure: () => void;
+  /** An attempt worked: allow the full number of attempts again. */
+  succeeded: () => void;
+  cancel: () => void;
+  reset: () => void;
+}
+
 export function createRetryController(
   onRetry: () => void,
   maxDelay = 30000,
   initialDelay = 1000,
   options: RetryControllerOptions = {},
-): { start: () => void; cancel: () => void; reset: () => void } {
+): RetryController {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let delay = initialDelay;
   let attempts = 0;
+  let gaveUp = false;
 
   function schedule() {
     timer = setTimeout(() => {
@@ -80,6 +92,7 @@ export function createRetryController(
       attempts++;
       if (options.maxAttempts !== undefined && attempts >= options.maxAttempts) {
         timer = null;
+        gaveUp = true;
         if (options.onGiveUp) options.onGiveUp();
         return;
       }
@@ -99,15 +112,25 @@ export function createRetryController(
     doCancel();
     delay = initialDelay;
     attempts = 0;
+    gaveUp = false;
   }
 
   function doStart() {
-    doCancel();
-    attempts = 0;
+    doReset();
     schedule();
   }
 
-  return { start: doStart, cancel: doCancel, reset: doReset };
+  return {
+    start: doStart,
+    ensure: () => {
+      if (timer === null && !gaveUp) schedule();
+    },
+    succeeded: () => {
+      attempts = 0;
+    },
+    cancel: doCancel,
+    reset: doReset,
+  };
 }
 
 // Dev fallback; production uses VITE_RUST_BACKEND_URL env var

@@ -103,11 +103,10 @@ make status</pre>
     <script>
       import { SERVICE_IDS, isFullOutage, createRetryController, type HealthEntry } from "../lib/health";
       import { connectLiveStream } from "../lib/live";
-      import { setStatus, setDetail, setDiagnostic, showOutage } from "../lib/health-ui";
+      import { setStatus, setDiagnostic, showOutage, showService } from "../lib/health-ui";
 
       let connectTimer: ReturnType<typeof setTimeout> | null = null;
       let wsDisconnected = true;
-      let wsEverConnected = false;
       let healthAbort: AbortController | null = null;
 
       // Single poller: exponential backoff via retry controller.
@@ -137,9 +136,9 @@ make status</pre>
         if (connectTimer !== null) return;
         connectTimer = setTimeout(() => {
           connectTimer = null;
-          if (wsDisconnected && !wsEverConnected && !document.hidden) {
+          if (wsDisconnected && !document.hidden) {
             console.log("[dashboard] WS connect timeout — using polling");
-            retry.start();
+            retry.ensure();
           }
         }, 3000);
       }
@@ -159,73 +158,17 @@ make status</pre>
           if (rawJson) rawJson.textContent = JSON.stringify(data, null, 2);
 
           for (const svc of SERVICE_IDS) {
-            const entry = data[svc] as HealthEntry | undefined;
-            if (!entry) {
-              setStatus(svc, "error", "unknown");
-              continue;
-            }
-            const status = entry.status as string;
-
-            // Rust
-            if (svc === "rust") {
-              setStatus("rust", status === "ok" ? "ok" : "error", status || "unknown");
-              if (status !== "ok") setDiagnostic("rust", (entry.fix as string) || (entry.error as string) || "");
-
-            // DB
-            } else if (svc === "db") {
-              setStatus("db",
-                status === "ok" ? "ok" : status === "error" ? "error" : "degraded",
-                entry.error ? "error: " + entry.error : status || "unknown");
-              if (status !== "ok") setDiagnostic("db", (entry.fix as string) || (entry.error as string) || "");
-
-            // Redis
-            } else if (svc === "redis") {
-              setStatus("redis",
-                status === "ok" ? "ok" : status === "error" ? "error" : "degraded",
-                status || "unknown");
-              if (status !== "ok") setDiagnostic("redis", (entry.fix as string) || (entry.error as string) || "");
-
-            // Storage
-            } else if (svc === "storage") {
-              setStatus("storage",
-                status === "ok" ? "ok" : status === "error" ? "error" : "degraded",
-                entry.error ? "error: " + entry.error : status || "unknown");
-              if (status !== "ok") setDiagnostic("storage", (entry.fix as string) || (entry.error as string) || "");
-
-            // Python
-            } else if (svc === "python") {
-              const pyLabel =
-                status === "ok" ? "ok" :
-                status === "unavailable" ? "not running" :
-                status === "error" ? "error" : "unknown";
-              setStatus("python",
-                status === "ok" ? "ok" : status === "unavailable" ? "degraded" : "error",
-                pyLabel);
-              if (status !== "ok") setDiagnostic("python", (entry.fix as string) || (entry.error as string) || "");
-              if (entry.detail) {
-                setDetail("python", JSON.stringify(entry.detail, null, 2));
-              } else if (entry.error) {
-                setDetail("python", entry.error as string);
-              } else {
-                setDetail("python", "");
-              }
-
-            // Auth
-            } else if (svc === "auth") {
-              if (status === "ok") {
-                setStatus("auth", "ok", "enabled");
-                setDetail("auth", "");
-              } else {
-                setStatus("auth", "degraded", "disabled");
-                setDetail("auth", (entry.fix as string) || "JWT_SECRET not set — auth disabled");
-                setDiagnostic("auth", (entry.fix as string) || "");
-              }
-            }
+            showService(svc, (data[svc] as HealthEntry | undefined) ?? { status: "error", error: "unknown" });
           }
 
-          if (isFullOutage(data)) {
-            showOutage(true);
-            retry.start();
+          const outage = isFullOutage(data);
+          showOutage(outage);
+          if (outage) {
+            retry.ensure();
+          } else if (wsDisconnected) {
+            retry.succeeded(); // keep polling in place of live updates
+          } else {
+            retry.cancel();
           }
 
         } catch (err) {
@@ -239,7 +182,7 @@ make status</pre>
           if (rawJson) rawJson.textContent =
             "Error: could not reach /api/health — backend may be down\n\n" + msg +
             "\n\nTry: make down-dev && make dev";
-          retry.start();
+          retry.ensure();
         }
       }
 
@@ -247,14 +190,7 @@ make status</pre>
       function applyHealthUpdate(event: import("../lib/live").LiveEvent) {
         if (event.type !== "health_update") return;
         const { service, status, detail } = event.data;
-        if (status === "ok") {
-          setStatus(service, "ok", "ok");
-          setDetail(service, "");
-          setDiagnostic(service, "");
-        } else {
-          setStatus(service, "error", status);
-          if (detail) setDetail(service, detail);
-        }
+        showService(service, { status, detail });
       }
 
       function initLiveStream() {
@@ -264,7 +200,6 @@ make status</pre>
           if (event.type === "connection_status") {
             if (event.data.status === "connected") {
               wsDisconnected = false;
-              wsEverConnected = true;
               retry.cancel();
               if (connectTimer !== null) {
                 clearTimeout(connectTimer);
@@ -301,7 +236,7 @@ make status</pre>
         } else {
           retry.reset();
           fetchHealth();
-          if (wsDisconnected && !wsEverConnected) {
+          if (wsDisconnected) {
             startConnectTimeout();
           }
         }

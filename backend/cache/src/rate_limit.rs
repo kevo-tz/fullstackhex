@@ -11,7 +11,7 @@ use std::time::Duration;
 
 /// Returns the current time as ms since Unix epoch, or 0 if the system clock
 /// is before the epoch (never panics).
-fn unix_epoch_ms() -> u64 {
+pub(crate) fn unix_epoch_ms() -> u64 {
     (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
@@ -59,6 +59,7 @@ impl RedisClient {
         // ARGV[3] = max requests
         // ARGV[4] = member ID (unique per request)
         // ARGV[5] = TTL for the key (seconds)
+        // ARGV[6] = window length (ms); the oldest entry leaves after it
         let script = r#"
             redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
             local count = redis.call('ZCARD', KEYS[1])
@@ -68,7 +69,7 @@ impl RedisClient {
                 return {1, tonumber(ARGV[3]) - count - 1, 0}
             else
                 local reset = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
-                return {0, 0, tonumber(reset[2]) + tonumber(ARGV[5]) * 1000}
+                return {0, 0, tonumber(reset[2]) + tonumber(ARGV[6])}
             end
         "#;
 
@@ -82,6 +83,7 @@ impl RedisClient {
             max_requests.to_string(),
             member_id,
             ttl_secs.to_string(),
+            window.as_millis().to_string(),
         ];
 
         let result: Vec<i64> = self
@@ -126,7 +128,7 @@ impl RedisClient {
         Ok(count)
     }
 
-    /// Check and apply progressive brute-force backoff.
+    /// Check progressive brute-force backoff.
     ///
     /// Tracks login failures per IP+endpoint. Failure count determines cooldown:
     ///   - 5 failures  → 60s block
@@ -136,56 +138,34 @@ impl RedisClient {
     /// Returns an error with the remaining cooldown seconds if the IP is blocked.
     /// Call this BEFORE the rate limit check on login endpoints.
     ///
-    /// Uses a Lua script to atomically GET and TTL the backoff key.
-    ///
     /// # Errors
     ///
     /// Returns `CacheError::BackoffBlocked` when the IP is blocked,
     /// or `CacheError::CommandFailed` on Redis errors.
     pub async fn backoff_check(&self, ip: &str, endpoint: &str) -> Result<(), CacheError> {
-        let key = self.make_key("backoff", &format!("{ip}:{endpoint}"));
-
-        // KEYS[1] = backoff:<ip:endpoint>
-        // Returns: {count, ttl} or {-1, -1} if key missing or expired
+        // KEYS[1] = failure counter, KEYS[2] = block marker (expires with the block)
+        // Returns: {count, block TTL}; the TTL is negative when not blocked.
         let script = r#"
-            local count = redis.call('GET', KEYS[1])
-            if count then
-                local ttl = redis.call('TTL', KEYS[1])
-                if ttl == -1 then
-                    redis.call('DEL', KEYS[1])
-                    return {-1, -1}
-                end
-                return {count, ttl}
-            end
-            return {-1, -1}
+            return {tonumber(redis.call('GET', KEYS[1]) or 0), redis.call('TTL', KEYS[2])}
         "#;
 
         let result: Vec<i64> = self
             .client
-            .eval(script, vec![key], Vec::<String>::new())
+            .eval(
+                script,
+                self.backoff_keys(ip, endpoint),
+                Vec::<String>::new(),
+            )
             .await
             .map_err(CacheError::CommandFailed)?;
 
-        let count = result[0];
-        let remaining_ttl = result[1];
-
-        if count < 0 {
-            return Ok(());
-        }
-
-        let count = count as u64;
-        let (_ttl, label) = backoff_params(count);
-
-        // Counts below 5 are tracking-only — never block
-        if count < 5 {
-            return Ok(());
-        }
-
-        if remaining_ttl > 0 {
+        let count = result[0].max(0) as u64;
+        // TTL rounds down, so a block in its last second reads 0.
+        if result[1] >= 0 {
             return Err(CacheError::BackoffBlocked {
-                remaining_secs: remaining_ttl as u64,
+                remaining_secs: (result[1] as u64).max(1),
                 count,
-                label: label.to_string(),
+                label: backoff_params(count).1.to_string(),
             });
         }
 
@@ -195,58 +175,64 @@ impl RedisClient {
     /// Record a failed login attempt, incrementing the backoff counter.
     ///
     /// Call this AFTER a failed login (wrong password, invalid credentials).
-    /// The TTL is set based on the current failure count threshold.
+    /// The counter outlives the block it causes by [`BACKOFF_MEMORY_SECS`]:
+    /// were they to expire together, the count would restart after every block
+    /// and the longer tiers would never be reached.
     ///
     /// # Errors
     ///
     /// Returns `CacheError::CommandFailed` on Redis errors.
     /// Note: this function does NOT return `BackoffBlocked` — use `backoff_check` for that.
     pub async fn backoff_increment(&self, ip: &str, endpoint: &str) -> Result<(), CacheError> {
-        let key = self.make_key("backoff", &format!("{ip}:{endpoint}"));
-
-        // Lua script: atomic INCR + EXPIRE with correct TTL based on count.
-        // KEYS[1] = backoff key
-        // ARGV[1-4] = TTL thresholds: tracking, 60s, 5min, 30min
+        // KEYS[1] = failure counter, KEYS[2] = block marker
+        // ARGV[1] = extra counter lifetime,
+        // ARGV[2..4] = block seconds from 5, 10 and 20 failures
         let script = r#"
             local count = redis.call('INCR', KEYS[1])
-            local ttl
-            if count == 1 then
-                ttl = tonumber(ARGV[1])
-            elseif count < 5 then
-                ttl = tonumber(ARGV[2])
-            elseif count < 10 then
-                ttl = tonumber(ARGV[3])
-            else
-                ttl = tonumber(ARGV[4])
+            local block = 0
+            if count >= 20 then
+                block = tonumber(ARGV[4])
+            elseif count >= 10 then
+                block = tonumber(ARGV[3])
+            elseif count >= 5 then
+                block = tonumber(ARGV[2])
             end
-            redis.call('EXPIRE', KEYS[1], ttl)
+            redis.call('EXPIRE', KEYS[1], block + tonumber(ARGV[1]))
+            if block > 0 then
+                redis.call('SET', KEYS[2], '1', 'EX', block)
+            end
             return count
         "#;
 
-        let (t1, _) = backoff_params(1);
-        let (t2, _) = backoff_params(5);
-        let (t3, _) = backoff_params(10);
-        let (t4, _) = backoff_params(20);
-
-        let keys = vec![key];
         let args = vec![
-            t1.to_string(),
-            t2.to_string(),
-            t3.to_string(),
-            t4.to_string(),
+            BACKOFF_MEMORY_SECS.to_string(),
+            backoff_params(5).0.to_string(),
+            backoff_params(10).0.to_string(),
+            backoff_params(20).0.to_string(),
         ];
 
         let _count: u64 = self
             .client
-            .eval(script, keys, args)
+            .eval(script, self.backoff_keys(ip, endpoint), args)
             .await
             .map_err(CacheError::CommandFailed)?;
 
         Ok(())
     }
+
+    fn backoff_keys(&self, ip: &str, endpoint: &str) -> Vec<String> {
+        let key = format!("{ip}:{endpoint}");
+        vec![
+            self.make_key("backoff", &key),
+            self.make_key("backoff_block", &key),
+        ]
+    }
 }
 
-/// Returns (ttl_seconds, label) for the given failure count.
+/// How long failures are remembered after the last one, on top of its block.
+const BACKOFF_MEMORY_SECS: u64 = 900;
+
+/// Returns (block_seconds, label) for the given failure count.
 pub(crate) fn backoff_params(count: u64) -> (u64, &'static str) {
     if count >= 20 {
         (1800, "30min") // 30 minutes
@@ -255,7 +241,7 @@ pub(crate) fn backoff_params(count: u64) -> (u64, &'static str) {
     } else if count >= 5 {
         (60, "60s") // 1 minute
     } else {
-        (60, "tracking") // Track below threshold with 60s TTL
+        (0, "tracking") // counted, never blocked
     }
 }
 
@@ -265,8 +251,8 @@ mod tests {
 
     #[test]
     fn backoff_below_threshold() {
-        assert_eq!(backoff_params(0), (60, "tracking"));
-        assert_eq!(backoff_params(4), (60, "tracking"));
+        assert_eq!(backoff_params(0), (0, "tracking"));
+        assert_eq!(backoff_params(4), (0, "tracking"));
     }
 
     #[test]
@@ -285,5 +271,73 @@ mod tests {
     fn backoff_level_3() {
         assert_eq!(backoff_params(20), (1800, "30min"));
         assert_eq!(backoff_params(200), (1800, "30min"));
+    }
+
+    async fn redis() -> Option<RedisClient> {
+        use super::super::test_util::{TEST_NAMESPACE, require_redis_url, test_client};
+        test_client(&require_redis_url(), TEST_NAMESPACE).await
+    }
+
+    /// Seconds of block left as `backoff_check` reports them; 0 when not blocked.
+    async fn blocked_for(client: &RedisClient, ip: &str) -> u64 {
+        match client.backoff_check(ip, "login").await {
+            Ok(()) => 0,
+            Err(CacheError::BackoffBlocked { remaining_secs, .. }) => remaining_secs,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn integration_backoff_escalates_as_documented() {
+        let Some(client) = redis().await else { return };
+        let ip = uuid::Uuid::new_v4().to_string();
+        for failure in 1..=20u64 {
+            client.backoff_increment(&ip, "login").await.unwrap();
+            let expected = match failure {
+                0..=4 => 0,
+                5..=9 => 60,
+                10..=19 => 300,
+                _ => 1800,
+            };
+            let actual = blocked_for(&client, &ip).await;
+            assert!(
+                actual <= expected && actual + 2 >= expected,
+                "{failure} failures: blocked {actual}s, expected {expected}s"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn integration_backoff_count_survives_its_block() {
+        let Some(client) = redis().await else { return };
+        let ip = uuid::Uuid::new_v4().to_string();
+        for _ in 0..9 {
+            client.backoff_increment(&ip, "login").await.unwrap();
+        }
+        // The 60 s block runs out; the next failure is the tenth.
+        let block = client.backoff_keys(&ip, "login").remove(1);
+        let _: () = client.client.del(block).await.unwrap();
+        assert_eq!(blocked_for(&client, &ip).await, 0);
+        client.backoff_increment(&ip, "login").await.unwrap();
+        assert!(blocked_for(&client, &ip).await > 290);
+    }
+
+    #[tokio::test]
+    async fn integration_rate_limit_resets_when_the_window_ends() {
+        let Some(client) = redis().await else { return };
+        let key = uuid::Uuid::new_v4().to_string();
+        let window = Duration::from_secs(10);
+        let start = unix_epoch_ms();
+        assert!(
+            client
+                .rate_limit_check(&key, window, 1)
+                .await
+                .unwrap()
+                .allowed
+        );
+        let denied = client.rate_limit_check(&key, window, 1).await.unwrap();
+        assert!(!denied.allowed);
+        let wait = denied.reset_at - start;
+        assert!((10_000..11_000).contains(&wait), "reset after {wait} ms");
     }
 }

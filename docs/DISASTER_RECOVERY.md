@@ -16,7 +16,7 @@ Creates `.backup/pg_dump-<timestamp>.sql` using `pg_dump --clean --if-exists`.
 ./scripts/restore.sh .backup <timestamp>
 ```
 
-Restores from a specific backup timestamp. Uses `psql` to replay the dump.
+Restores from a specific backup timestamp. `psql` replays the dump in one transaction: if anything fails, the database stays as it was.
 
 ### Point-in-time recovery
 
@@ -34,7 +34,7 @@ For production, enable WAL archiving in `postgresql.conf` and use `pg_basebackup
 ./scripts/restore.sh .backup <timestamp>
 ```
 
-Copies the RDB file back into the container and restarts Redis via `docker compose restart redis`.
+Stops Redis, copies the RDB file into its volume, builds a new append-only file from it, and starts Redis again. Copying the file alone is not enough: Redis overwrites it on shutdown and reads only the append-only file at startup.
 
 ### AOF persistence
 
@@ -44,18 +44,18 @@ Redis is configured with `--appendonly yes` by default. AOF files are stored in 
 
 ### Data location
 
-RustFS stores data in the `rustfs_data` Docker volume.
+RustFS stores data in the `rustfs_data` Docker volume. Compose prefixes its name, so the commands below take it from the container.
 
 ### Backup
 
 ```bash
-docker run --rm -v rustfs_data:/data -v .backup:/backup alpine tar czf /backup/rustfs-<timestamp>.tar.gz -C /data .
+docker run --rm --volumes-from fullstackhex_rustfs -v "$PWD/.backup:/backup" alpine tar czf /backup/rustfs-<timestamp>.tar.gz -C /data .
 ```
 
 ### Restore
 
 ```bash
-docker run --rm -v rustfs_data:/data -v .backup:/backup alpine tar xzf /backup/rustfs-<timestamp>.tar.gz -C /data
+docker run --rm --volumes-from fullstackhex_rustfs -v "$PWD/.backup:/backup" alpine tar xzf /backup/rustfs-<timestamp>.tar.gz -C /data
 ```
 
 ## Container Failure Recovery

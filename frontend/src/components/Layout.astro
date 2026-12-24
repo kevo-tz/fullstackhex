@@ -27,6 +27,15 @@ const metaType = ogType || "website";
     <meta name="twitter:card" content="summary" />
     <meta name="referrer" content="no-referrer" />
     <link rel="stylesheet" href="/styles/layout.css" />
+    <script>
+      // In the head, because module scripts run in document order and the
+      // scripts of the pages call fetch() as soon as they run.
+      import { createSessionFetch } from "../lib/session";
+
+      const pageAbort = new AbortController();
+      window.addEventListener("pagehide", () => pageAbort.abort());
+      window.fetch = createSessionFetch(window.fetch.bind(window), pageAbort.signal);
+    </script>
   </head>
   <body>
     <a href="#main-content" class="skip-link">Skip to content</a>
@@ -70,34 +79,11 @@ const metaType = ogType || "website";
     </div>
     <footer>port 8001 &middot; <a href="https://github.com/kevo-tz/fullstackhex" style="color:inherit">github.com/kevo-tz/fullstackhex</a></footer>
     <script>
-      const origFetch = window.fetch.bind(window);
-      const pageAbort = new AbortController();
-      const abortSignal = pageAbort.signal;
-      const inFlightGet: Map<string, Promise<Response>> = new Map();
-      let refreshPromise: Promise<boolean> | null = null;
-      let refreshAttempted = false;
-      let refreshSucceeded = false;
-
-      window.addEventListener("pagehide", () => pageAbort.abort());
-
-      function withPageAbort(init?: RequestInit): RequestInit | undefined {
-        if (!init) return { signal: abortSignal };
-        return { ...init, signal: init.signal ? AbortSignal.any([init.signal, abortSignal]) : abortSignal };
-      }
-
-      function dedupGet(url: string): Promise<Response> {
-        const existing = inFlightGet.get(url);
-        if (existing) return existing;
-        const p = origFetch(url, withPageAbort()).finally(() => {
-          inFlightGet.delete(url);
-        });
-        inFlightGet.set(url, p);
-        return p;
-      }
+      import { getCsrfToken } from "../lib/csrf";
 
       async function fetchUser(): Promise<Record<string, string> | null> {
         try {
-          const res = await dedupGet("/api/auth/me");
+          const res = await fetch("/api/auth/me");
           if (!res.ok) return null;
           const data = await res.json();
           // Fallback response when auth disabled: { status: "disabled" }
@@ -162,7 +148,10 @@ const metaType = ogType || "website";
 
       async function logout() {
         try {
-          await fetch("/api/auth/logout", { method: "POST" });
+          await fetch("/api/auth/logout", {
+            method: "POST",
+            headers: { "X-CSRF-Token": getCsrfToken() },
+          });
         } catch { /* server session cleanup is best-effort */ }
         sessionStorage.removeItem("csrf_token");
         window.location.href = "/login";
@@ -171,66 +160,6 @@ const metaType = ogType || "website";
         logout?: () => void;
       }
       (window as CustomWindow).logout = logout;
-
-      async function performRefresh(): Promise<boolean> {
-        refreshAttempted = true;
-        try {
-          const refreshRes = await origFetch(
-            "/api/auth/refresh",
-            withPageAbort({
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-            }),
-          );
-          if (refreshRes.ok) {
-            const data = await refreshRes.json().catch(() => ({}));
-            if (data.csrf_token) {
-              sessionStorage.setItem("csrf_token", data.csrf_token);
-            }
-            refreshSucceeded = true;
-            return true;
-          }
-          document.cookie = "access_token=; path=/; max-age=0";
-          document.cookie = "refresh_token=; path=/; max-age=0";
-          return false;
-        } catch (err) {
-          console.warn("Token refresh failed:", err instanceof Error ? err.message : String(err));
-          return false;
-        }
-      }
-
-      window.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (typeof urlStr !== "string" || !urlStr.startsWith("/api/")) {
-          return origFetch(input, withPageAbort(init));
-        }
-        const plainGet = (init?.method ?? "GET").toUpperCase() === "GET" && init === undefined;
-        const res = await (plainGet ? dedupGet(urlStr) : origFetch(input, withPageAbort(init)));
-        if (res.status === 401 && !(init?.body instanceof FormData)) {
-          const isMe = urlStr === "/api/auth/me";
-          const hasSession =
-            document.cookie.includes("access_token=") ||
-            document.cookie.includes("refresh_token=");
-          if (isMe && (!hasSession || (refreshAttempted && !refreshSucceeded))) {
-            // Guest or refresh already failed — just return unauthenticated.
-            return res;
-          }
-          if (!refreshPromise) {
-            refreshPromise = performRefresh().finally(() => { refreshPromise = null; });
-          }
-          const ok = await refreshPromise;
-          if (ok) {
-            try {
-              const retryReq = new Request(input, init);
-              return origFetch(retryReq);
-            } catch (retryErr) {
-              console.warn("Retry failed:", retryErr instanceof Error ? retryErr.message : String(retryErr));
-              return res;
-            }
-          }
-        }
-        return res;
-      }) as typeof fetch;
 
       updateNav();
 

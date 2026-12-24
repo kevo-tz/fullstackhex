@@ -142,7 +142,7 @@ pub struct FeatureFlags {
 
 - Stored as `FeatureFlags` in `AppState` (always present — defaults to `false`)
 - Exposed in `/health` response as `feature_flags` object
-- Used by `maintenance_middleware`: returns 503 for all routes except `/health`, `/metrics`, `/metrics/`, `/live`
+- Used by `maintenance_middleware`: returns 503 for all routes except `/health`, `/metrics`, `/metrics/`, `/live`, `/auth/me`
 - Extend the struct to add new feature flags as needed
 - See `.env.example` for flag configuration
 

@@ -146,13 +146,14 @@ async fn validate_ws_connection(
         );
     }
 
-    let mut token_jti: Option<String> = None;
+    let mut token_claims: Option<auth::jwt::Claims> = None;
     let maybe_user_id = if let Some(ref auth_service) = state.auth {
         if let Some(ref token_value) = token {
             match auth_service.jwt.validate_token(token_value) {
                 Ok(claims) => {
-                    token_jti = Some(claims.jti);
-                    Some(claims.sub)
+                    let user_id = claims.sub.clone();
+                    token_claims = Some(claims);
+                    Some(user_id)
                 }
                 Err(_) => {
                     return WsConnectionOutcome::Reject(
@@ -190,13 +191,14 @@ async fn validate_ws_connection(
         }
     };
 
-    // A logged-out (blacklisted) access token must not open a socket, the
-    // same rule the HTTP auth middleware applies.
-    if let (Some(jti), Some(auth_service)) = (token_jti.as_deref(), state.auth.as_ref())
-        && !jti.is_empty()
-    {
-        let blocked = match redis.cache_get::<bool>("blacklist", jti).await {
-            Ok(v) => v.unwrap_or(false),
+    // A revoked access token (logout, password reset, account deletion) must
+    // not open a socket, the same rule the HTTP auth middleware applies.
+    if let (Some(claims), Some(auth_service)) = (&token_claims, state.auth.as_ref()) {
+        let blocked = match redis
+            .access_token_revoked(&claims.jti, &claims.sub, claims.authenticated_ms())
+            .await
+        {
+            Ok(revoked) => revoked,
             Err(e) => {
                 tracing::warn!(error = %e, "WS blacklist check failed — Redis error");
                 !auth_service.config.fail_open_on_redis_error

@@ -91,3 +91,46 @@ def test_import_without_secret_leaves_root_logger_unconfigured() -> None:
     )
     assert result.stdout.strip() == "0"
     assert "SIDECAR_SHARED_SECRET is empty" in result.stderr
+
+
+def test_redis_client_survives_a_failed_startup_ping(monkeypatch) -> None:
+    """Redis being down at startup must not disable replay protection for good."""
+    import asyncio
+
+    import app.main
+
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:1/0")
+
+    async def run():
+        async with lifespan(app.main.app):
+            assert app.main.redis_client is not None
+
+    asyncio.run(run())
+
+
+def test_json_formatter_keeps_request_fields() -> None:
+    import json
+
+    from app.main import JsonFormatter
+
+    record = logging.makeLogRecord(
+        {"msg": "GET /", "trace_id": "t", "duration_ms": 12, "status_code": 200}
+    )
+    line = json.loads(JsonFormatter().format(record))
+    assert (line["trace_id"], line["duration_ms"], line["status_code"]) == ("t", 12, 200)
+
+
+def test_metrics_add_up_all_workers(tmp_path) -> None:
+    """With several workers, /metrics must not depend on which one answers."""
+    env = os.environ | {"PROMETHEUS_MULTIPROC_DIR": str(tmp_path), "SIDECAR_SHARED_SECRET": "x"}
+    worker = "from app.main import *; CombinedMiddleware._record('/a', 'GET', '', 200, 0.1)"
+    for _ in range(2):
+        subprocess.run([sys.executable, "-c", worker], env=env, check=True)
+    result = subprocess.run(
+        [sys.executable, "-c", "from app.main import *; print(metrics().body.decode())"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert 'python_requests_total{endpoint="/a",method="GET",status="200"} 2.0' in result.stdout

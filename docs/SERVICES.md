@@ -74,14 +74,17 @@ GET /health
 Response (aggregated — all sub-services checked in a single call):
 ```json
 {
-  "rust":    { "status": "ok", "service": "api", "version": "0.14.5" },
+  "rust":    { "status": "ok", "service": "api" },
   "db":      { "status": "ok" },
   "redis":   { "status": "ok" },
-  "storage": { "status": "ok", "bucket": "fullstackhex" },
-  "python":  { "status": "unavailable", "error": "socket not found", "fix": "Start the Python sidecar..." },
-  "auth":    { "status": "ok" }
+  "storage": { "status": "ok" },
+  "python":  { "status": "unavailable" },
+  "auth":    { "status": "ok" },
+  "feature_flags": { "maintenance_mode": false }
 }
 ```
+
+`storage` is `ok` when storage answers within 2 seconds, accepts the credentials and has the bucket, `error` when not, and `disabled` without storage settings. The reason of a failure is in the backend log.
 
 Individual sub-endpoints (`/health/db`, `/health/redis`, `/health/storage`, `/health/python`, `/health/auth`) return the same per-service JSON as the keys above.
 
@@ -137,14 +140,17 @@ Requires `uv` (installed in Step 1 of SETUP.md).
 
 ```python
 # app/main.py
+from importlib.metadata import version
+
 from fastapi import FastAPI
 
 app = FastAPI()
+PY_API_VERSION = version("py-api")
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "service": "py-api", "version": "0.14.5"}
+    return {"status": "ok", "service": "py-api", "version": PY_API_VERSION}
 ```
 
 > **Note:** Add new routes here as Python business logic grows. py-api runs

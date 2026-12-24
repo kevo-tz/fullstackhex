@@ -56,6 +56,9 @@ const altText = isLogin ? "Need an account? Register" : "Already have an account
 </div>
 
 <script>
+  import { errorMessage } from "../lib/api-error";
+  import { getCsrfToken } from "../lib/csrf";
+
   const form = document.getElementById("auth-form") as HTMLFormElement;
   const isLogin = form.dataset.isLogin === "true";
   const error = document.getElementById("auth-error") as HTMLDivElement;
@@ -119,6 +122,15 @@ const altText = isLogin ? "Need an account? Register" : "Already have an account
     error.classList.remove("visible");
   }
 
+  // The OAuth callback comes back here when the provider login did not work out.
+  const OAUTH_ERRORS: Record<string, string> = {
+    oauth_failed: "Signing in with that provider failed. Please try again.",
+    oauth_account_exists:
+      "An account with this email already exists. Sign in the way you did before.",
+  };
+  const oauthError = OAUTH_ERRORS[new URLSearchParams(window.location.search).get("error") ?? ""];
+  if (oauthError) showError(oauthError);
+
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     hideError();
@@ -138,7 +150,7 @@ const altText = isLogin ? "Need an account? Register" : "Already have an account
     try {
       const endpoint = isLogin ? "/api/auth/login" : "/api/auth/register";
       const headers: Record<string, string> = { "Content-Type": "application/json" };
-      const csrfToken = sessionStorage.getItem("csrf_token");
+      const csrfToken = getCsrfToken();
       if (csrfToken) headers["x-csrf-token"] = csrfToken;
       const res = await fetch(endpoint, {
         method: "POST",
@@ -147,9 +159,7 @@ const altText = isLogin ? "Need an account? Register" : "Already have an account
       });
 
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        const msg = typeof data.error === "object" && data.error !== null ? data.error.message : data.error;
-        throw new Error(msg || `Request failed (${res.status})`);
+        throw new Error(await errorMessage(res));
       }
 
       const data = await res.json();

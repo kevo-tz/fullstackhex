@@ -1,5 +1,5 @@
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use domain::error::ApiError;
 
 /// Maintenance mode middleware — returns 503 when FEATURE_MAINTENANCE is enabled,
 /// unless the request targets a whitelisted route (health, metrics).
@@ -19,11 +19,7 @@ pub async fn maintenance_middleware(
         && let Some(flags) = req.extensions().get::<domain::FeatureFlags>()
         && flags.maintenance_mode
     {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{\"error\":\"maintenance mode\"}",
-        )
-            .into_response();
+        return ApiError::ServiceUnavailable("maintenance mode".into()).into_response();
     }
     next.run(req).await
 }

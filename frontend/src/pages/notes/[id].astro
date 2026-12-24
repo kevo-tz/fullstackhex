@@ -54,9 +54,14 @@ const { id } = Astro.params;
 </Layout>
 
 <script>
-  const noteId = document.getElementById("note-id")?.dataset.id || "";
+  import { errorMessage } from "../../lib/api-error";
+  import { getCsrfToken } from "../../lib/csrf";
+
+  // Encoded: an ID such as "../auth/me" must not reach another endpoint.
+  const noteId = encodeURIComponent(document.getElementById("note-id")?.dataset.id || "");
 
   async function loadNote() {
+    let status = 0;
     document.getElementById("detail-loading")!.classList.remove("hidden");
     document.getElementById("detail-error")!.classList.add("hidden");
     document.getElementById("detail-content")!.classList.add("hidden");
@@ -64,9 +69,8 @@ const { id } = Astro.params;
     try {
       const res = await fetch(`/api/notes/${noteId}`);
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        const errMsg = typeof body?.error === "string" ? body.error : body?.error?.message || `HTTP ${res.status}`;
-        throw new Error(errMsg);
+        status = res.status;
+        throw new Error(await errorMessage(res));
       }
       const note = await res.json();
 
@@ -81,7 +85,7 @@ const { id } = Astro.params;
       document.getElementById("detail-error")!.classList.remove("hidden");
       const msg = err instanceof Error ? err.message : "";
       (document.getElementById("detail-error-heading") as HTMLElement).textContent =
-        msg.startsWith("HTTP 4") ? "Note not found" : "Could not load note";
+        status === 404 || status === 422 ? "Note not found" : "Could not load note";
       (document.getElementById("detail-error-msg") as HTMLElement).textContent =
         msg || "Could not load note";
     }
@@ -107,7 +111,7 @@ const { id } = Astro.params;
     confirmBtn.textContent = "Deleting…";
     modal?.close();
     try {
-      const csrf = (await import("../../lib/csrf")).getCsrfToken();
+      const csrf = getCsrfToken();
       const res = await fetch(`/api/notes/${noteId}`, {
         method: "DELETE",
         headers: csrf ? { "X-CSRF-Token": csrf } : {},

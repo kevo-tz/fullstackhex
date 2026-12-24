@@ -25,7 +25,7 @@ py-sidecar = { path = "../py-sidecar" }
 cache = { path = "../cache" }
 auth = { path = "../auth" }
 storage = { path = "../storage" }
-domain = { path = "../domain", features = ["api", "cache-conv", "db-conv"] }
+domain = { path = "../domain", features = ["api", "cache-conv", "db-conv", "sqlx-conv"] }
 reqwest = { version = "0.13", features = ["stream"] }
 futures-util = "0.3"
 uuid = { workspace = true }
@@ -35,5 +35,5 @@ base64 = "0.23"
 serial_test = { workspace = true }
 tempfile = "3"
 uuid = { workspace = true }
-tokio = { workspace = true, features = ["net", "io-util", "sync"] }
+tokio = { workspace = true, features = ["net", "io-util", "sync", "test-util"] }
 proptest = { workspace = true }

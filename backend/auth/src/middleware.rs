@@ -8,49 +8,7 @@ use axum::extract::FromRequestParts;
 use axum::http::StatusCode;
 use axum::http::{Method, request::Parts};
 use axum::response::{IntoResponse, Response};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
-
-/// In-process cache of blacklisted JTI values, keyed by JTI → expiry time.
-///
-/// Bounded to [`MAX_BLACKLIST_CACHE_ENTRIES`]; Redis remains the source of truth.
-static BLACKLIST_CACHE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-
-/// Hard cap on the in-process blacklist cache to bound memory.
-const MAX_BLACKLIST_CACHE_ENTRIES: usize = 100_000;
-
-/// Look up a JTI in the in-process blacklist cache.
-///
-/// Returns `true` if the JTI is present and unexpired, `false` if absent or expired.
-fn blacklisted_in_process(jti: &str) -> bool {
-    let Some(cache) = BLACKLIST_CACHE.get() else {
-        return false;
-    };
-    let Ok(mut map) = cache.lock() else {
-        return false;
-    };
-    match map.get(jti) {
-        Some(expiry) if *expiry > Instant::now() => true,
-        Some(_) => {
-            map.remove(jti);
-            false
-        }
-        None => false,
-    }
-}
-
-/// Remember a JTI as blacklisted until `expiry`.
-fn cache_blacklisted(jti: &str, expiry: Instant) {
-    let Some(cache) = BLACKLIST_CACHE.get() else {
-        return;
-    };
-    if let Ok(mut map) = cache.lock()
-        && map.len() < MAX_BLACKLIST_CACHE_ENTRIES
-    {
-        map.insert(jti.to_string(), expiry);
-    }
-}
+use std::sync::Arc;
 
 /// Authenticated user context extracted from the request.
 #[derive(Debug, Clone)]
@@ -150,15 +108,24 @@ pub async fn auth_middleware(
     };
 
     // Bearer extraction (sync, always available)
-    let bearer_user = extract_bearer(&req, &auth_service);
+    let bearer = extract_bearer_with_login_time(&req, &auth_service);
 
     // Determine the auth source and resolve the user.
     // Cookie auth (including CSRF validation) is only run when we actually
     // need cookie auth — bearer-authenticated requests skip it entirely.
-    let auth_user: Option<AuthUser> = match auth_service.config.auth_mode {
-        AuthMode::Bearer => bearer_user,
-        AuthMode::Both if bearer_user.is_some() => bearer_user,
-        _ => {
+    let auth_user: Option<AuthUser> = match (&auth_service.config.auth_mode, bearer) {
+        (AuthMode::Bearer | AuthMode::Both, Some((user, auth_ms))) => {
+            // Cookie sessions carry no JTI (logout destroys the session
+            // itself), so only bearer tokens need this Redis lookup.
+            if let Some(redis) = &redis
+                && token_rejected(redis, &auth_service, &user, auth_ms).await
+            {
+                return next.run(req).await;
+            }
+            Some(user)
+        }
+        (AuthMode::Bearer, None) => None,
+        (AuthMode::Cookie, _) | (AuthMode::Both, None) => {
             // Cookie auth prep: parse session cookie + validate CSRF (sync)
             let cookie_session = match cookie_auth_prepare(&req) {
                 Ok(s) => s,
@@ -175,63 +142,6 @@ pub async fn auth_middleware(
         }
     };
 
-    // JWT blacklist check. Cookie sessions carry no JTI (logout destroys the
-    // session itself), so skip the Redis round-trip for them.
-    if let (Some(user), Some(redis)) = (&auth_user, &redis)
-        && !user.jti.is_empty()
-    {
-        // Fast path: in-process blacklist cache avoids a Redis round-trip
-        // per authenticated request for repeat tokens.
-        if blacklisted_in_process(&user.jti) {
-            tracing::debug!(
-                jti = %user.jti,
-                user_id = %user.user_id,
-                "blacklisted token rejected (in-process cache)"
-            );
-            return next.run(req).await;
-        }
-
-        let is_blacklisted: Option<bool> = match redis.cache_get("blacklist", &user.jti).await {
-            Ok(Some(v)) => Some(v),
-            Ok(None) => Some(false),
-            Err(e) => {
-                tracing::warn!(
-                    jti = %user.jti,
-                    error = %e,
-                    "blacklist check failed — Redis error"
-                );
-                None
-            }
-        };
-        match is_blacklisted {
-            Some(true) => {
-                tracing::debug!(
-                    jti = %user.jti,
-                    user_id = %user.user_id,
-                    "blacklisted token rejected"
-                );
-                let expiry =
-                    Instant::now() + std::time::Duration::from_secs(auth_service.config.jwt_expiry);
-                cache_blacklisted(&user.jti, expiry);
-                return next.run(req).await;
-            }
-            None if auth_service.config.fail_open_on_redis_error => {
-                tracing::warn!(
-                    jti = %user.jti,
-                    "blacklist check failed — allowing request (Redis unavailable, fail-open)"
-                );
-            }
-            None => {
-                tracing::warn!(
-                    jti = %user.jti,
-                    "blacklist check failed — rejecting request (fail-closed)"
-                );
-                return next.run(req).await;
-            }
-            Some(false) => {}
-        }
-    }
-
     if let Some(user) = auth_user {
         req.extensions_mut().insert(user);
     }
@@ -239,11 +149,52 @@ pub async fn auth_middleware(
     next.run(req).await
 }
 
+/// Whether a valid access token must be refused because it was revoked (logout,
+/// password reset, account deletion). When Redis cannot answer, the result
+/// follows `fail_open_on_redis_error`.
+async fn token_rejected(
+    redis: &cache::RedisClient,
+    auth_service: &AuthService,
+    user: &AuthUser,
+    auth_ms: u64,
+) -> bool {
+    match redis
+        .access_token_revoked(&user.jti, &user.user_id, auth_ms)
+        .await
+    {
+        Ok(revoked) => {
+            if revoked {
+                tracing::debug!(jti = %user.jti, user_id = %user.user_id, "revoked token rejected");
+            }
+            revoked
+        }
+        Err(e) => {
+            let fail_open = auth_service.config.fail_open_on_redis_error;
+            tracing::warn!(
+                jti = %user.jti,
+                error = %e,
+                fail_open,
+                "token revocation check failed — Redis error"
+            );
+            !fail_open
+        }
+    }
+}
+
 /// Extract and validate a Bearer token from the Authorization header.
+#[cfg(test)]
 pub(crate) fn extract_bearer(
     req: &axum::http::Request<axum::body::Body>,
     auth_service: &AuthService,
 ) -> Option<AuthUser> {
+    extract_bearer_with_login_time(req, auth_service).map(|(user, _)| user)
+}
+
+/// The bearer token's user, and when that user signed in (Unix ms).
+fn extract_bearer_with_login_time(
+    req: &axum::http::Request<axum::body::Body>,
+    auth_service: &AuthService,
+) -> Option<(AuthUser, u64)> {
     let header = req.headers().get("authorization")?;
     let value = header.to_str().ok()?;
     // Case-insensitive Bearer prefix per RFC 9110 Section 11.6.2
@@ -254,14 +205,16 @@ pub(crate) fn extract_bearer(
     let token = token_value.trim_start();
 
     let claims = auth_service.jwt.validate_token(token).ok()?;
-    Some(AuthUser {
+    let auth_ms = claims.authenticated_ms();
+    let user = AuthUser {
         user_id: claims.sub,
         email: claims.email,
         name: claims.name,
         provider: claims.provider,
         jti: claims.jti,
         session_id: None, // bearer auth has no session
-    })
+    };
+    Some((user, auth_ms))
 }
 
 /// Sync preparation: parse session cookie and validate CSRF.

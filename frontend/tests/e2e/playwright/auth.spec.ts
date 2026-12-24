@@ -48,3 +48,28 @@ test.describe("Auth Login", () => {
     });
   });
 });
+
+test.describe("Session", () => {
+  test("survives an expired access token and ends with logout", async ({ page, context }) => {
+    const user = getSharedTestUser() ?? (await registerTestUser());
+    await page.goto("/login");
+    await page.fill("#email", user.email);
+    await page.fill("#password", user.password);
+    await page.click("#submit-btn");
+    await page.waitForURL("**/profile");
+    await expect(page.locator("#user-email")).toHaveText(user.email);
+
+    // The short-lived cookies are gone; the refresh cookie is still there.
+    await context.clearCookies({ name: /^(access_token|session)$/ });
+    await page.reload();
+    await expect(page.locator("#user-email")).toHaveText(user.email);
+    await expect(page.locator("#auth-nav .user-menu")).toHaveText(user.email);
+
+    await page.click("#nav-logout");
+    await page.waitForURL("**/login");
+    await page.goto("/profile");
+    await expect(page.locator("#auth-guard")).toBeVisible();
+    const left = (await context.cookies()).filter((c) => c.value !== "");
+    expect(left.map((c) => c.name)).toEqual([]);
+  });
+});

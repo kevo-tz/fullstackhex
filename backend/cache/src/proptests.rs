@@ -15,11 +15,11 @@ proptest! {
 
     /// backoff_params must return exact TTL and label for each bucket.
     #[test]
-    fn backoff_params_exact_buckets(count: u64) {
+    fn backoff_params_exact_buckets(count in prop_oneof![0u64..40, any::<u64>()]) {
         let (ttl, label) = rate_limit::backoff_params(count);
         match count {
             0..=4 => {
-                assert_eq!(ttl, 60);
+                assert_eq!(ttl, 0);
                 assert_eq!(label, "tracking");
             }
             5..=9 => {

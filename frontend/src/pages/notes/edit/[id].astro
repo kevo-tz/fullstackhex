@@ -45,7 +45,11 @@ const { id } = Astro.params;
 </Layout>
 
 <script>
-  const noteId = document.getElementById("note-id")?.dataset.id || "";
+  import { errorMessage } from "../../../lib/api-error";
+  import { getCsrfToken } from "../../../lib/csrf";
+
+  // Encoded: an ID such as "../auth/me" must not reach another endpoint.
+  const noteId = encodeURIComponent(document.getElementById("note-id")?.dataset.id || "");
 
   async function loadNote() {
     document.getElementById("edit-loading")!.classList.remove("hidden");
@@ -55,9 +59,7 @@ const { id } = Astro.params;
     try {
       const res = await fetch(`/api/notes/${noteId}`);
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        const errMsg = typeof body?.error === "string" ? body.error : body?.error?.message || `HTTP ${res.status}`;
-        throw new Error(errMsg);
+        throw new Error(await errorMessage(res));
       }
       const note = await res.json();
 
@@ -103,7 +105,7 @@ const { id } = Astro.params;
     submitBtn.textContent = "Saving…";
 
     try {
-      const csrf = (await import("../../../lib/csrf")).getCsrfToken();
+      const csrf = getCsrfToken();
       const res = await fetch(`/api/notes/${noteId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json", ...(csrf ? { "X-CSRF-Token": csrf } : {}) },
@@ -111,10 +113,9 @@ const { id } = Astro.params;
       });
 
       if (res.ok) {
-        window.location.href = `/notes/${encodeURIComponent(noteId)}`;
+        window.location.href = `/notes/${noteId}`;
       } else {
-        const data = await res.json().catch(() => ({}));
-        formError.textContent = (data as { error?: string }).error || "Failed to update note";
+        formError.textContent = await errorMessage(res, "Failed to update note");
         formError.classList.remove("hidden");
       }
     } catch {

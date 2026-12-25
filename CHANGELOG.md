@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An overloaded database gave `500 Internal server error`**: when no connection is free in time, `/auth` and `/notes` now answer 503 "Try again in a moment".
 - **`/health` waited 5 seconds for a silent Python sidecar or Redis**, as long as the container health check allows: now 2.
 - **The frontend image crashed on start when built with Bun 1.5** (`Cannot find package 'zod'`): `zod` is now a direct dependency, and CI builds and starts the image.
-- **The frontend image held libraries for musl Linux that it cannot use** (about 85 MB): `bun.lock` names the C library of each platform package again.
+- **The frontend image held libraries for musl Linux that it cannot use** (about 85 MB): the image build deletes them.
 - **Dependabot could not update the frontend**: it was set to `npm`, which does not update `bun.lock` and now fails on every run. It is set to `bun`.
 - **Maintenance mode and request metrics missed `/auth`, `/storage` and `/notes`.**
 - **`install.sh` deleted an existing folder** with the name of the new project. It also accepted every tool version, and `--dry-run` crashed.
